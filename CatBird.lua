@@ -996,7 +996,7 @@ SlashCmdList["BIRDHURRICANE"] = function(msg)
 	AC.Bird:ExecuteHurricaneCombo()
 end
 
--- 获取buff剩余时间（参考CheckBuffer实现）
+-- 获取玩家buff剩余时间
 function Bird:GetBuffTimeLeft(buffName, unit)
     unit = unit or "player"
     
@@ -1004,31 +1004,13 @@ function Bird:GetBuffTimeLeft(buffName, unit)
     if unit ~= "player" then
         return nil, "仅支持检查玩家buff"
     end
-    
-    -- 方法1：使用CheckBuffer的方式（GetPlayerAuraIndex + GetPlayerBuffTimeLeft）
-    if GetPlayerAuraIndex and GetPlayerBuffTimeLeft then
-        local buffIndex = GetPlayerAuraIndex(buffName)
-        if buffIndex and buffIndex >= 0 then
-            local timeLeft = GetPlayerBuffTimeLeft(buffIndex)
-            return timeLeft, string.format("CheckBuffer方式: 剩余%.1f秒", timeLeft)
-        end
+
+    local timeLeft, source = AC.Lib.GetPlayerAuraTimeLeft(buffName)
+    if timeLeft then
+        return timeLeft, string.format("%s: 剩余%.1f秒", source, timeLeft)
     end
-    
-    -- 方法2：使用AutoCat的方式作为备选
-    local found, index = AC.Lib.Buff(buffName, unit)
-    if found then
-        -- 尝试使用GetPlayerBuffTimeLeft
-        if GetPlayerBuffTimeLeft then
-            local timeLeft = GetPlayerBuffTimeLeft(index)
-            if timeLeft then
-                return timeLeft, string.format("AutoCat+时间API: 剩余%.1f秒", timeLeft)
-            end
-        end
-        
-        return 0, "找到buff但无法获取剩余时间"
-    end
-    
-    return nil, "未找到buff"
+
+    return nil, source
 end
 
 -- 增强版Eclipse状态检查（含剩余时间）

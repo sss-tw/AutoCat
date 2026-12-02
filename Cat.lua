@@ -115,15 +115,12 @@ local function T35ModeEnabled(mode, isBoss)
 	return mode == "use" or (mode == "boss" and isBoss)
 end
 
+-- 没有"使用："效果的饰品（被动饰品）任何模式都不使用
 local function UseT35Trinket(slot, mode, isBoss, isUsable)
-	if GetInventoryItemCooldown("player", slot) ~= 0 then
+	if not isUsable or GetInventoryItemCooldown("player", slot) ~= 0 then
 		return false
 	end
-	if mode == "force" then
-		UseInventoryItem(slot)
-		return true
-	end
-	if T35ModeEnabled(mode, isBoss) and isUsable then
+	if mode == "force" or T35ModeEnabled(mode, isBoss) then
 		UseInventoryItem(slot)
 		return true
 	end
@@ -132,10 +129,22 @@ end
 
 local function HandleT35ForceTrinkets()
 	if AC.Options.t35BurstTrinketUpper == "force" then
-		UseT35Trinket(13, AC.Options.t35BurstTrinketUpper, false, false)
+		UseT35Trinket(13, AC.Options.t35BurstTrinketUpper, false, AC.TrinketUsable.upper)
 	end
 	if AC.Options.t35BurstTrinketBelow == "force" then
-		UseT35Trinket(14, AC.Options.t35BurstTrinketBelow, false, false)
+		UseT35Trinket(14, AC.Options.t35BurstTrinketBelow, false, AC.TrinketUsable.below)
+	end
+end
+
+-- 爆发期间狂暴没放出去的原因，变化时写一行战斗日志，便于事后排查时机
+-- key 相同只写第一次，避免距离、冷却数字每次按键都刷一行
+local lastBurstNote = ""
+local function NoteBurstState(key, text)
+	if key ~= lastBurstNote then
+		lastBurstNote = key
+		if key ~= "" and AC.Event.WriteCombatLog then
+			AC.Event.WriteCombatLog("爆发：" .. (text or key))
+		end
 	end
 end
 
@@ -144,9 +153,12 @@ local function HandleT35Burst(suppressBleed)
 		return false
 	end
 	if not AC.Lib.Buff("阿莎曼之怒") then
+		NoteBurstState("")
 		return false
 	end
 	if not AC.Lib.IsTargetInRange() then
+		local distance = AC.Event.UnitXP_SP3 and UnitXP("distanceBetween", "player", "target")
+		NoteBurstState("range", string.format("爪击够不到目标（UnitXP距离%s码），跳过爆发处理", distance and string.format("%.1f", distance) or "?"))
 		return false
 	end
 
@@ -155,7 +167,14 @@ local function HandleT35Burst(suppressBleed)
 	UseT35Trinket(13, AC.Options.t35BurstTrinketUpper, isBoss, AC.TrinketUsable.upper)
 	UseT35Trinket(14, AC.Options.t35BurstTrinketBelow, isBoss, AC.TrinketUsable.below)
 
-	if T35ModeEnabled(AC.Options.t35BurstBerserk, isBoss) and not AC.Lib.Buff("狂暴") and AC.Lib.SpellReady("狂暴") then
+	if not T35ModeEnabled(AC.Options.t35BurstBerserk, isBoss) then
+		NoteBurstState("mode", "狂暴设置为" .. tostring(AC.Options.t35BurstBerserk) .. "，目标" .. (isBoss and "是" or "不是") .. "Boss，不放狂暴")
+	elseif AC.Lib.Buff("狂暴") then
+		NoteBurstState("已有狂暴")
+	elseif not AC.Lib.SpellReady("狂暴") then
+		NoteBurstState("cooldown", string.format("狂暴冷却中（剩余%.1f秒）", AC.Lib.GetSpellCooldown("狂暴")))
+	else
+		NoteBurstState("施放狂暴")
 		CastSpellByName("狂暴")
 		return true
 	end
@@ -586,7 +605,7 @@ function AC.Combat.Bleed(useShapeshift)
 
     -- 变身回能逻辑
     if dmMana >= AC.Config.shapeshiftMana and gcdLeft < 0.05 and
-       not AC.Lib.Buff("狂暴") and not hasPredatorReveal and
+       not AC.Lib.Buff("狂暴") and not hasPredatorReveal and not AC.Event.IsClearcastHidden() and
        not AC.Lib.Buff("自然变形") and
        not AC.Lib.Buff("裂隙诅咒") and
        (myPower < AC.Config.clawEnergy - 24 or (AC.Combat.tigerFuryTimer and GetTime() - AC.Combat.tigerFuryTimer > 10 and myPower < AC.Config.rakeEnergy)) then
@@ -702,7 +721,7 @@ function AC.Combat.Backstab()
     --     end
     -- end
     if dmMana >= AC.Config.shapeshiftMana and energyConserve < 1.7
-       and not AC.Lib.Buff("狂暴") and not hasPredatorReveal
+       and not AC.Lib.Buff("狂暴") and not hasPredatorReveal and not AC.Event.IsClearcastHidden()
        and not AC.Lib.Buff("自然变形")
        and not AC.Lib.Buff("裂隙诅咒")
        and myPower < AC.Config.tearEnergy - 20 then
@@ -815,7 +834,7 @@ function AC.Combat.RendBleed()
 
     -- 变身回能逻辑
     if dmMana >= AC.Config.shapeshiftMana and
-        not AC.Lib.Buff("狂暴") and not hasPredatorReveal and
+        not AC.Lib.Buff("狂暴") and not hasPredatorReveal and not AC.Event.IsClearcastHidden() and
         not AC.Lib.Buff("自然变形") and
         not AC.Lib.Buff("裂隙诅咒") and
         (myPower < AC.Config.clawEnergy - 24 or (AC.Combat.rendBleedTigerFuryTimer and GetTime() - AC.Combat.rendBleedTigerFuryTimer > 10 and myPower < AC.Config.rakeEnergy)) then

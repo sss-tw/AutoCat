@@ -112,6 +112,212 @@ AC.Event.lastSwarmTime = 0 -- 上次虫群时间
 AC.Event.bleenCheckDelay = 0.3 -- 流血检查延迟
 AC.Event.dotDurationDelay = 0.08 -- 新增：网络延迟补偿
 
+-- 自身buff位（32个，含隐藏光环）满时，新buff不会下发到客户端，Nampower也读不到；
+-- 但服务器端效果仍在，只能靠光环施加事件和回能消息推断。duration为空表示不限制总时长。
+AC.Event.buffTickFallback = {
+	["阿莎曼之怒"] = { pattern = "^你从阿莎曼之怒获得了%d+点能量", duration = 10, gap = 4, start = 0, last = 0 },
+	["猛虎之怒"] = { pattern = "^你从猛虎之怒获得了%d+点能量", gap = 3.5, start = 0, last = 0 },
+}
+
+function AC.Event.IsBuffTickActive(buffName)
+	local f = AC.Event.buffTickFallback[buffName]
+	if not f or f.last == 0 then
+		return false
+	end
+	local now = GetTime()
+	return now - f.last <= f.gap and (not f.duration or now - f.start <= f.duration)
+end
+
+-- 节能施法buff位满时同样不可见，且没有回能消息可用：
+-- 从光环施加事件开始，到下一个耗能技能施放或到期为止。
+-- 客户端不知道这个buff，能量不够时可能在本地就拦下技能，
+-- 所以出现一次能量不足后不再当免费技能用（blocked），但到期前仍要避免变身把它浪费掉。
+AC.Event.clearcastFallback = { active = false, blocked = false, start = 0, expire = 0 }
+
+function AC.Event.IsClearcastHidden()
+	local c = AC.Event.clearcastFallback
+	return c.active and GetTime() < c.expire
+end
+
+-- 撕裂神像的buff（终结技后下一个撕碎减能量）没有光环施加事件，buff位满时没有任何信号，
+-- 只能按"装着撕裂神像放终结技且buff位已满"推断，到下一个撕碎或到期为止
+AC.Event.tearFallback = { active = false, expire = 0 }
+
+function AC.Event.IsHiddenBuffActive(buffName)
+	if buffName == "节能施法" then
+		return AC.Event.IsClearcastHidden() and not AC.Event.clearcastFallback.blocked
+	end
+	if buffName == "撕裂神像" then
+		return AC.Event.tearFallback.active and GetTime() < AC.Event.tearFallback.expire
+	end
+	return AC.Event.IsBuffTickActive(buffName)
+end
+
+-- CombatLogAdd 由 SuperWoW 提供，写入 WoWCombatLog.txt（需开启战斗记录）
+local function WriteCombatLog(text)
+	if type(CombatLogAdd) == "function" then
+		CombatLogAdd("#LOCAL# AutoCat：" .. text)
+	end
+end
+AC.Event.WriteCombatLog = WriteCombatLog
+
+local function MarkBuffFallback(name, f, hidden, source)
+	local now = GetTime()
+	if now - f.last > f.gap then
+		f.start = now
+		if hidden == nil then
+			hidden = not AC.Lib.Buff(name)
+		end
+		if hidden then
+			local text = name .. "不可见（buff位已满），按" .. source .. "判定生效"
+			WriteCombatLog(text)
+			if Cat and Cat:IsDebugging() then
+				DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96Cat Debug:|r " .. text)
+			end
+		end
+	end
+	f.last = now
+end
+
+local function NoteBuffTick(msg)
+	for name, f in pairs(AC.Event.buffTickFallback) do
+		if string.find(msg, f.pattern) then
+			MarkBuffFallback(name, f, nil, "回能消息")
+			return
+		end
+	end
+end
+
+local SHAPESHIFT_SPELLS = {
+	["猎豹形态"] = true, ["熊形态"] = true, ["巨熊形态"] = true,
+	["水栖形态"] = true, ["旅行形态"] = true, ["枭兽形态"] = true,
+}
+
+-- 读不到消耗字段时按会消耗处理：宁可提前结束兜底，也不要误判还有节能施法
+local function SpellConsumesClearcast(spellId, name)
+	if SHAPESHIFT_SPELLS[name] then
+		return true
+	end
+	local ok, cost = pcall(GetSpellRecField, spellId, "manaCost")
+	if not ok or type(cost) ~= "number" then
+		return true
+	end
+	if cost > 0 then
+		return true
+	end
+	local pctOk, pct = pcall(GetSpellRecField, spellId, "manaCostPercentage")
+	return pctOk and type(pct) == "number" and pct > 0
+end
+
+local function NoteClearcastProc(capped, durationMs)
+	local c = AC.Event.clearcastFallback
+	local now = GetTime()
+	if not capped then
+		c.active = false
+		return
+	end
+	if c.active and c.start == now then
+		return
+	end
+	c.active = true
+	c.blocked = false
+	c.start = now
+	c.expire = now + ((tonumber(durationMs) or 0) > 0 and tonumber(durationMs) / 1000 or 15)
+	WriteCombatLog("节能施法不可见（buff位已满），按光环施加事件判定生效")
+	if Cat and Cat:IsDebugging() then
+		DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96Cat Debug:|r 节能施法不可见（buff位已满），按光环施加事件判定生效")
+	end
+end
+
+-- 触发节能施法的那个技能可能和光环施加事件同一帧到达，同一帧的施法不算消耗
+local function NoteClearcastConsume(spellId, name)
+	local c = AC.Event.clearcastFallback
+	if not AC.Event.IsClearcastHidden() or GetTime() <= c.start then
+		return
+	end
+	if SpellConsumesClearcast(spellId, name) then
+		c.active = false
+		WriteCombatLog("不可见的节能施法已被" .. name .. "消耗")
+	end
+end
+
+-- Nampower 光环数组 1-32 槽是buff，全部非空即buff位已满
+local function IsPlayerBuffBarFull()
+	if type(GetUnitField) ~= "function" then
+		return false
+	end
+	local ok, auras = pcall(GetUnitField, "player", "aura")
+	if not ok or type(auras) ~= "table" then
+		return false
+	end
+	for slot = 1, 32 do
+		local spellId = auras[slot]
+		if type(spellId) ~= "number" or spellId <= 0 then
+			return false
+		end
+	end
+	return true
+end
+
+local function NoteTearIdolCast(name)
+	local t = AC.Event.tearFallback
+	if name == "撕碎" then
+		if t.active and GetTime() < t.expire then
+			WriteCombatLog("不可见的撕裂神像已被撕碎消耗")
+		end
+		t.active = false
+	elseif (name == "凶猛撕咬" or name == "撕扯") and AC.Lib.CheckInventoryItemName(18, "撕裂神像") then
+		if IsPlayerBuffBarFull() then
+			t.active = true
+			t.expire = GetTime() + 10
+			WriteCombatLog("撕裂神像不可见（buff位已满），按" .. name .. "判定生效")
+		else
+			t.active = false
+		end
+	end
+end
+
+local function NotePlayerCast(spellId)
+	if type(GetSpellRecField) ~= "function" or not spellId then
+		return
+	end
+	local ok, name = pcall(GetSpellRecField, spellId, "name")
+	name = ok and name or tostring(spellId)
+	NoteClearcastConsume(spellId, name)
+	NoteTearIdolCast(name)
+end
+
+local function NoteClearcastBlocked()
+	local c = AC.Event.clearcastFallback
+	if AC.Event.IsClearcastHidden() and not c.blocked then
+		c.blocked = true
+		WriteCombatLog("不可见的节能施法被客户端能量检查拦截，改为只阻止变身")
+	end
+end
+
+-- Nampower AURA_CAST_ON_SELF：arg1=技能ID，arg8=持续毫秒，arg9=光环栏状态（1=buff栏满，2=debuff栏满）
+-- 每个光环效果各触发一次，阿莎曼之怒有两个回能效果，同一时刻会收到两次
+local lastAuraCastLog = 0
+local function NoteAuraCast(spellId, capStatus, durationMs)
+	if type(GetSpellRecField) ~= "function" or not spellId then
+		return
+	end
+	local ok, name = pcall(GetSpellRecField, spellId, "name")
+	if ok and name == "节能施法" then
+		NoteClearcastProc(math.mod(tonumber(capStatus) or 0, 2) == 1, durationMs)
+		return
+	end
+	local f = ok and name and AC.Event.buffTickFallback[name]
+	if f then
+		local capped = math.mod(tonumber(capStatus) or 0, 2) == 1
+		if name == "阿莎曼之怒" and GetTime() ~= lastAuraCastLog then
+			lastAuraCastLog = GetTime()
+			WriteCombatLog("阿莎曼之怒光环施加事件，buff栏" .. (capped and "已满" or "未满"))
+		end
+		MarkBuffFallback(name, f, capped, "光环施加事件")
+	end
+end
+
 -- 创建一个 Frame 并监听事件
 local frame = CreateFrame("Frame")
 
@@ -140,6 +346,8 @@ frame:RegisterEvent("SPELLCAST_INTERRUPTED")
 frame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
 frame:RegisterEvent("PLAYER_AURAS_CHANGED")
 frame:RegisterEvent("CHAT_MSG_SPELL_SELF_DAMAGE")
+frame:RegisterEvent("CHAT_MSG_SPELL_PERIODIC_SELF_BUFFS")
+frame:RegisterEvent("CHAT_MSG_SPELL_SELF_BUFF")
 frame:RegisterEvent("UPDATE_SHAPESHIFT_FORM")
 frame:RegisterEvent("UPDATE_SHAPESHIFT_FORMS")
 
@@ -153,6 +361,7 @@ frame:RegisterEvent("PLAYER_REGEN_ENABLED")
 -- Nampower结构化事件；未安装时安全忽略注册失败。
 RegisterOptionalEvent("UNIT_CASTEVENT")
 RegisterOptionalEvent("SPELL_MISS_SELF")
+RegisterOptionalEvent("AURA_CAST_ON_SELF")
 
 
 
@@ -211,6 +420,9 @@ function AC.EventHandlers.OnEvent()
 
     -- 背面判断
     elseif event == "UI_ERROR_MESSAGE" then
+        if arg1 == (ERR_OUT_OF_ENERGY or "能量不足") then
+            NoteClearcastBlocked()
+        end
         if arg1=="你必须位于目标背后" then
             AC.Event.errorBehindTimer = GetTime()
             AC.Event.errorBehind = false
@@ -347,6 +559,9 @@ function AC.EventHandlers.OnEvent()
             end
 
             local playerGUID = GetUnitGuid("player")
+            if arg1 == playerGUID then
+                NotePlayerCast(arg4)
+            end
             if arg1 == playerGUID and AC.Bear and AC.Bear.OnPlayerSpellCast then
                 local spellName
                 if type(GetSpellNameAndRankForId) == "function" then
@@ -426,6 +641,13 @@ function AC.EventHandlers.OnEvent()
             or string.find(arg1 or "", "你的撕扯.*没有击中.*")) then
             AC.Event.ripDelayTime[targetGUID] = nil
         end
+
+    -- 阿莎曼之怒/猛虎之怒回能，用于buff位满时的兜底判定
+    elseif event == "CHAT_MSG_SPELL_PERIODIC_SELF_BUFFS" or event == "CHAT_MSG_SPELL_SELF_BUFF" then
+        NoteBuffTick(arg1 or "")
+
+    elseif event == "AURA_CAST_ON_SELF" then
+            NoteAuraCast(arg1, arg9, arg8)
     end
 end
 

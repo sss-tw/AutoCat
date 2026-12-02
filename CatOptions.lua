@@ -451,7 +451,7 @@ function Cat:OnInitialize()
 							trinket_upper = {
 								type = "text",
 								name = "爆发时使用上部饰品",
-								desc = "阿莎曼之怒出现时上部饰品的使用策略；无条件使用会跳过饰品可用性扫描",
+								desc = "阿莎曼之怒出现时上部饰品的使用策略；无条件使用表示冷却好就用、不等爆发；没有使用效果的饰品任何模式都不会使用",
 								order = 2,
 								get = function() return self.db.profile.combat.t35_burst.trinket_upper end,
 								set = function(value)
@@ -468,7 +468,7 @@ function Cat:OnInitialize()
 							trinket_below = {
 								type = "text",
 								name = "爆发时使用下部饰品",
-								desc = "阿莎曼之怒出现时下部饰品的使用策略；无条件使用会跳过饰品可用性扫描",
+								desc = "阿莎曼之怒出现时下部饰品的使用策略；无条件使用表示冷却好就用、不等爆发；没有使用效果的饰品任何模式都不会使用",
 								order = 3,
 								get = function() return self.db.profile.combat.t35_burst.trinket_below end,
 								set = function(value)

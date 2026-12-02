@@ -126,12 +126,78 @@ function AC.Lib.GetDebuffNameByIndex(unit, index)
 	return false, "未发现BUFF"
 end
 
+-- 从原生玩家光环枚举中取得供 SetPlayerBuff/GetPlayerBuffTimeLeft/CancelPlayerBuff 使用的句柄。
+-- GetPlayerBuff 返回的句柄有自己的排序，不能用 Nampower 的原始 aura 槽代替。
+local function FindLegacyPlayerAuraIndex(buffName)
+	if type(GetPlayerBuff) ~= "function" then
+		return -1
+	end
+
+	for displayIndex = 0, 64 do
+		local succeeded, buffIndex = pcall(GetPlayerBuff, displayIndex, "HELPFUL|HARMFUL")
+		if not succeeded or type(buffIndex) ~= "number" or buffIndex < 0 then
+			break
+		end
+
+		local found, name = AC.Lib.PlayerBuffNameByIndex(buffIndex)
+		if found and name == buffName then
+			return buffIndex
+		end
+	end
+
+	return -1
+end
+
+-- 优先通过 Nampower 的完整光环数组查找玩家光环。
+-- 返回值：Nampower读取成功、是否找到、原生玩家光环句柄、spellId、0-based原始aura槽。
+local function FindPlayerAuraByNampower(buffName)
+	if type(GetUnitField) ~= "function" or type(GetSpellRecField) ~= "function" then
+		return false
+	end
+
+	local succeeded, auras = pcall(GetUnitField, "player", "aura")
+	if not succeeded or type(auras) ~= "table" then
+		return false
+	end
+
+	for slot, spellId in pairs(auras) do
+		if type(slot) == "number" and type(spellId) == "number" and spellId > 0 then
+			local hidden = false
+			if type(IsAuraHidden) == "function" then
+				local hiddenSucceeded, hiddenValue = pcall(IsAuraHidden, spellId)
+				if hiddenSucceeded and (hiddenValue == 1 or hiddenValue == true or hiddenValue == "1") then
+					hidden = true
+				end
+			end
+
+			if not hidden then
+				local nameSucceeded, name = pcall(GetSpellRecField, spellId, "name")
+				if nameSucceeded and name == buffName then
+					return true, true, -1, spellId, slot - 1
+				end
+			end
+		end
+	end
+
+	return true, false, -1, nil, nil
+end
+
 -- 查找 Aura（BUFF 或 DEBUFF）并返回 (found, index)
 function AC.Lib.Buff(buffName, unit)
 	unit = unit or "player";  -- 默认检查玩家自己
 	local maxIndex = 64;
 
 	if unit == "player" then
+		-- Nampower 能读取完整光环数组，避免自身光环过多时原生枚举不完整。
+		-- 未安装或读取失败时，保留原来的 Tooltip 扫描作为降级方案。
+		local nampowerAvailable, found, index, spellId, auraSlot = FindPlayerAuraByNampower(buffName)
+		if nampowerAvailable then
+			if not found and AC.Event.IsHiddenBuffActive and AC.Event.IsHiddenBuffActive(buffName) then
+				return true
+			end
+			return found, index, spellId, auraSlot
+		end
+
 		-- 扫描buff位
 		for i = 0, maxIndex do
 			-- 通过索引尝试访问buff
@@ -144,6 +210,9 @@ function AC.Lib.Buff(buffName, unit)
 			if name==buffName then
 				return true, i
 			end
+		end
+		if AC.Event.IsHiddenBuffActive and AC.Event.IsHiddenBuffActive(buffName) then
+			return true
 		end
 	else
 		-- 扫描debuff位
@@ -180,10 +249,56 @@ end
 
 -- 取消自己身上的buff
 function AC.Lib.CancelBuffByName(buffName)
-	local f, i = AC.Lib.Buff(buffName)
+	local f, i, spellId = AC.Lib.Buff(buffName)
 	if f then
-		CancelPlayerBuff(i)
+		if spellId and type(CancelPlayerAuraSpellId) == "function" then
+			-- 已经从 raw aura 数组确认存在，跳过 Nampower 内部的二次存在性检查。
+			pcall(CancelPlayerAuraSpellId, spellId, 1)
+		else
+			if not i or i < 0 then
+				i = FindLegacyPlayerAuraIndex(buffName)
+			end
+			if i and i >= 0 then
+				CancelPlayerBuff(i)
+			end
+		end
 	end
+end
+
+-- 获取玩家光环剩余时间。Nampower 使用 raw aura 槽；原生 API 使用 GetPlayerBuff 句柄。
+function AC.Lib.GetPlayerAuraTimeLeft(buffName)
+	local nampowerAvailable, found, index, spellId, auraSlot = FindPlayerAuraByNampower(buffName)
+	if nampowerAvailable then
+		if not found then
+			return nil, "未找到buff"
+		end
+
+		if auraSlot and type(GetPlayerAuraDuration) == "function" then
+			local succeeded, durationSpellId, remainingMs = pcall(GetPlayerAuraDuration, auraSlot)
+			if succeeded and durationSpellId == spellId and type(remainingMs) == "number" then
+				return remainingMs / 1000, "Nampower方式"
+			end
+		end
+
+		if not index or index < 0 then
+			index = FindLegacyPlayerAuraIndex(buffName)
+		end
+		if index and index >= 0 and type(GetPlayerBuffTimeLeft) == "function" then
+			return GetPlayerBuffTimeLeft(index), "原生索引方式"
+		end
+
+		return 0, "找到buff但无法获取剩余时间"
+	end
+
+	local legacyFound, legacyIndex = AC.Lib.Buff(buffName, "player")
+	if legacyFound and legacyIndex and legacyIndex >= 0 then
+		if type(GetPlayerBuffTimeLeft) == "function" then
+			return GetPlayerBuffTimeLeft(legacyIndex), "原生方式"
+		end
+		return 0, "找到buff但无法获取剩余时间"
+	end
+
+	return nil, "未找到buff"
 end
 
 
@@ -760,7 +875,17 @@ function AC.Lib.IsTargetInRange()
 		return false
 	end
 	
-	-- 优先使用TargetDistance的UnitXP判断逻辑
+	-- 优先用 Nampower 按爪击的射程判断（与动作条射程判定一致，大体型Boss边缘也算在内）；
+	-- 返回 -1 表示该技能不适用此判断，此时退回距离判断
+	if type(IsSpellInRange) == "function" then
+		local ok, inRange = pcall(IsSpellInRange, "爪击", "target")
+		if ok and inRange == 1 then
+			return true
+		elseif ok and inRange == 0 then
+			return false
+		end
+	end
+
 	if AC.Event.UnitXP_SP3 then
 		-- 近战距离：距离小于1码
 		local distance = UnitXP("distanceBetween", "player", "target")
