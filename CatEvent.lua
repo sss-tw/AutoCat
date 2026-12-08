@@ -97,10 +97,6 @@ AC.Event.lastPlayerCastStartSpell = "" -- 最近一次施法开始法术名
 AC.Event.lastPlayerCastStartTime = 0 -- 最近一次施法开始时间
 AC.Event.oldEnergy = 0 -- 旧能量值
 AC.Event.restoredEnergyTime = 0.0 -- 回能时间点
-AC.Event.rakeCheck = {} -- 扫击检查
-AC.Event.rakeDelayTime = {} -- 扫击延迟时间
-AC.Event.ripCheck = {} -- 撕扯检查
-AC.Event.ripDelayTime = {} -- 撕扯延迟时间
 AC.Event.moonfireCheck = {} -- 月火术检查
 AC.Event.moonfireDelayTime = {} -- 月火术延迟时间
 AC.Event.swarmCheck = {} -- 虫群检查
@@ -325,12 +321,159 @@ local function RegisterOptionalEvent(eventName)
 	return pcall(frame.RegisterEvent, frame, eventName)
 end
 
+-- 自然回能每2秒一跳：平时+20，狂暴下+40，同一帧可能叠上几点其他回能。
+-- 两跳至少隔1.5秒，避免把重整的"设为60"之类误认成一跳
+AC.Event.lastEnergyTick = 0
+local tickEnergy = nil
+
+local function NoteEnergyTick(e)
+    if not AC.Lib.GetShape(3) then
+        tickEnergy = nil
+        return
+    end
+    if tickEnergy then
+        local gain = e - tickEnergy
+        local isTick = (gain >= 20 and gain <= 25) or (gain >= 40 and gain <= 45 and AC.Lib.Buff("狂暴"))
+        if isTick and GetTime() - AC.Event.lastEnergyTick > 1.5 then
+            AC.Event.lastEnergyTick = GetTime()
+        end
+    end
+    tickEnergy = e
+end
+
+-- 距下一次自然回能的秒数；最近4秒内没观察到回能时返回nil
+function AC.Event.GetTimeToNextTick()
+    local since = GetTime() - AC.Event.lastEnergyTick
+    if since > 4 then
+        return nil
+    end
+    return 2 - math.mod(since, 2)
+end
+
 local function GetUnitGuid(unit)
 	local exists, guid = UnitExists(unit)
 	if exists then
 		return guid
 	end
 	return nil
+end
+
+-- 自己的撕扯/扫击（Nampower）：只认自己的施放、未命中和跳伤害。
+-- 目标身上的同名光环不分施放者，别的猫德的撕扯会让光环检测一直以为"还在"。
+local RIP_ID = 9896
+local RAKE_ID = 9904
+local BITE_ID = 31018
+local BLEED_AMPLITUDE = { [RIP_ID] = 2, [RAKE_ID] = 3 }
+-- 超过一跳间隔再加这么久没跳伤害，就当已经掉了
+local BLEED_TICK_SLACK = 0.5
+-- 杀戮（撕咬刷新流血）不发任何事件，只能靠撕咬后马上返还的1个连击点判断
+local CARNAGE_WINDOW = 0.5
+
+AC.Event.myBleeds = { [RIP_ID] = {}, [RAKE_ID] = {} }
+AC.Event.pendingBleeds = { [RIP_ID] = {}, [RAKE_ID] = {} }
+AC.Event.comboPoints = 0
+AC.Event.comboSpent = 0
+AC.Event.comboSpentTime = 0
+AC.Event.lastBite = { time = 0, guid = nil }
+
+local function BleedDuration(spellId)
+    if spellId == RAKE_ID then
+        return AC.Config.rakeDuration
+    end
+    local used = AC.Event.comboPoints
+    if GetTime() - AC.Event.comboSpentTime < 0.5 then
+        used = AC.Event.comboSpent
+    end
+    if used < 1 then
+        used = 5
+    end
+    -- 日志实测5星撕扯跳8次（16秒）
+    local duration = 6 + 2 * used
+    if AC.Lib.CheckInventoryItemName(18, "野蛮神像") then
+        duration = duration * 0.9
+    end
+    return duration
+end
+
+local function PromotePendingBleed(spellId, guid)
+    local p = AC.Event.pendingBleeds[spellId][guid]
+    if p and GetTime() - p.time > AC.Event.bleenCheckDelay then
+        AC.Event.myBleeds[spellId][guid] = { start = p.time, duration = p.duration, lastTick = p.time }
+        AC.Event.pendingBleeds[spellId][guid] = nil
+        return nil
+    end
+    return p
+end
+
+local function IsMyBleedUp(spellId, guid, now)
+    local r = AC.Event.myBleeds[spellId][guid]
+    if not r then
+        return false
+    end
+    if now - math.max(r.lastTick, r.start) > BLEED_AMPLITUDE[spellId] + BLEED_TICK_SLACK then
+        return false
+    end
+    return now < r.start + r.duration - AC.Event.dotDurationDelay
+end
+
+function AC.Event.HasMyBleed(spellId, guid)
+    if PromotePendingBleed(spellId, guid) then
+        return true
+    end
+    return IsMyBleedUp(spellId, guid, GetTime())
+end
+
+local function NoteBleedCast(spellId, guid)
+    AC.Event.pendingBleeds[spellId][guid] = { time = GetTime(), duration = BleedDuration(spellId) }
+end
+
+local function NoteBleedTick(spellId, guid)
+    PromotePendingBleed(spellId, guid)
+    local r = AC.Event.myBleeds[spellId][guid]
+    if not r then
+        return
+    end
+    local now = GetTime()
+    -- 最后一跳和到期同时发生；过了预计到期还在跳，说明撕咬刷新没认出来，从那次撕咬重新算
+    if now > r.start + r.duration + BLEED_TICK_SLACK then
+        local b = AC.Event.lastBite
+        if b.guid == guid and b.time > r.start and b.time + r.duration > now then
+            r.start = b.time
+        else
+            r.start = now - BLEED_AMPLITUDE[spellId]
+        end
+    end
+    r.lastTick = now
+end
+
+local function RefreshMyBleeds(guid, t)
+    for spellId in pairs(AC.Event.myBleeds) do
+        PromotePendingBleed(spellId, guid)
+        local r = AC.Event.myBleeds[spellId][guid]
+        if r and IsMyBleedUp(spellId, guid, t) then
+            r.start = t
+        end
+    end
+end
+
+local function NoteComboPoints()
+    local cp = GetComboPoints("target")
+    if cp < AC.Event.comboPoints then
+        AC.Event.comboSpent = AC.Event.comboPoints
+        AC.Event.comboSpentTime = GetTime()
+    end
+    AC.Event.comboPoints = cp
+    local b = AC.Event.lastBite
+    if cp > 0 and b.guid and GetTime() - b.time < CARNAGE_WINDOW and GetUnitGuid("target") == b.guid then
+        RefreshMyBleeds(b.guid, b.time)
+        b.guid = nil
+    end
+end
+
+local function ClearMyBleeds()
+    AC.Event.myBleeds = { [RIP_ID] = {}, [RAKE_ID] = {} }
+    AC.Event.pendingBleeds = { [RIP_ID] = {}, [RAKE_ID] = {} }
+    AC.Event.lastBite = { time = 0, guid = nil }
 end
 
 frame:RegisterEvent("PLAYER_LOGIN")
@@ -362,6 +505,8 @@ frame:RegisterEvent("PLAYER_REGEN_ENABLED")
 RegisterOptionalEvent("UNIT_CASTEVENT")
 RegisterOptionalEvent("SPELL_MISS_SELF")
 RegisterOptionalEvent("AURA_CAST_ON_SELF")
+RegisterOptionalEvent("SPELL_DAMAGE_EVENT_SELF")
+frame:RegisterEvent("PLAYER_COMBO_POINTS")
 
 
 
@@ -431,6 +576,9 @@ function AC.EventHandlers.OnEvent()
 
     -- 进入战斗
     elseif event == "PLAYER_REGEN_DISABLED" then
+        -- 重载后 PLAYER_ENTERING_WORLD 时天赋可能还没加载，阈值会变成默认值
+        AC.Lib.DriudRefreshInfo()
+
         -- 熊德进入战斗处理
         if AC.Bear then
             AC.Bear:OnEnterCombat()
@@ -445,6 +593,7 @@ function AC.EventHandlers.OnEvent()
         if AC.Combat and AC.Combat.ClearT35BurstFlags then
             AC.Combat.ClearT35BurstFlags()
         end
+        ClearMyBleeds()
 
         -- DEFAULT_CHAT_FRAME:AddMessage("|cFFff647e提示：|r|cFFfca4bc"..arg1.."|r")
     -- 施法事件处理，用于处理GCD
@@ -532,6 +681,7 @@ function AC.EventHandlers.OnEvent()
     -- 回能量事件处理
     elseif event == "UNIT_ENERGY" and arg1 == "player" then
         local e = UnitMana("player")
+        NoteEnergyTick(e)
         if e < 100 then -- 防止获取到蓝
             local Difference = e-AC.Event.oldEnergy
             --message("起始"..AC.Event.oldEnergy.."  当前"..e.."  差值"..Difference)
@@ -577,8 +727,8 @@ function AC.EventHandlers.OnEvent()
 
             -- 监控双流血
             -- 扫击
-            if arg1 == playerGUID and arg2 and arg4 == 9904 then
-                AC.Event.rakeDelayTime[arg2] = GetTime()
+            if arg1 == playerGUID and arg2 and arg4 == RAKE_ID then
+                NoteBleedCast(RAKE_ID, arg2)
                 AC.Event.lastRakeTime = GetTime() -- 记录上次扫击时间
                 if AC.Combat and arg1 == playerGUID and AC.Lib.Buff("阿莎曼之怒") then
                     AC.Combat.t35BurstRakeFlag = 1
@@ -587,8 +737,8 @@ function AC.EventHandlers.OnEvent()
                     end
                 end
             -- 撕扯
-            elseif arg1 == playerGUID and arg2 and arg4 == 9896 then
-                AC.Event.ripDelayTime[arg2] = GetTime()
+            elseif arg1 == playerGUID and arg2 and arg4 == RIP_ID then
+                NoteBleedCast(RIP_ID, arg2)
                 AC.Event.lastRipTime = GetTime() -- 记录上次撕扯时间
                 if AC.Combat and arg1 == playerGUID and AC.Lib.Buff("阿莎曼之怒") then
                     AC.Combat.t35BurstRipFlag = 1
@@ -596,6 +746,8 @@ function AC.EventHandlers.OnEvent()
                         DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96Cat Debug:|r T3.5爆发撕扯已确认施放，撕扯flag=1")
                     end
                 end
+            elseif arg1 == playerGUID and arg2 and arg4 == BITE_ID then
+                AC.Event.lastBite = { time = GetTime(), guid = arg2 }
             -- 会重置普攻的技能（针对职业：战士）
             -- 英勇打击或顺劈斩
             elseif arg4 == 25286 or arg4 == 20569 then
@@ -619,11 +771,20 @@ function AC.EventHandlers.OnEvent()
     -- Nampower 2.31+ 的结构化未命中事件：
     -- arg1=施法者GUID，arg2=目标GUID，arg3=技能ID，arg4=未命中类型。
     elseif event == "SPELL_MISS_SELF" then
-        if arg2 and arg3 == 9904 then
-            AC.Event.rakeDelayTime[arg2] = nil
-        elseif arg2 and arg3 == 9896 then
-            AC.Event.ripDelayTime[arg2] = nil
+        if arg2 and (arg3 == RAKE_ID or arg3 == RIP_ID) then
+            AC.Event.pendingBleeds[arg3][arg2] = nil
+        elseif arg3 == BITE_ID then
+            AC.Event.lastBite.guid = nil
         end
+
+    -- 自己的撕扯/扫击每跳伤害（扫击的直接伤害也算），确认流血还在
+    elseif event == "SPELL_DAMAGE_EVENT_SELF" then
+        if arg1 and (arg3 == RAKE_ID or arg3 == RIP_ID) then
+            NoteBleedTick(arg3, arg1)
+        end
+
+    elseif event == "PLAYER_COMBO_POINTS" then
+        NoteComboPoints()
 
     -- 兼容不提供 SPELL_MISS_SELF 的旧版 Nampower。
     elseif event == "CHAT_MSG_SPELL_SELF_DAMAGE" and AC.Event.nampowerEnabled then
@@ -633,13 +794,13 @@ function AC.EventHandlers.OnEvent()
             or string.find(arg1 or "", "你的扫击.*躲闪.*")
             or string.find(arg1 or "", "你的扫击.*格挡.*")
             or string.find(arg1 or "", "你的扫击.*没有击中.*")) then
-            AC.Event.rakeDelayTime[targetGUID] = nil
+            AC.Event.pendingBleeds[RAKE_ID][targetGUID] = nil
         elseif targetGUID and
             (string.find(arg1 or "", "你的撕扯.*招架.*")
             or string.find(arg1 or "", "你的撕扯.*躲闪.*")
             or string.find(arg1 or "", "你的撕扯.*格挡.*")
             or string.find(arg1 or "", "你的撕扯.*没有击中.*")) then
-            AC.Event.ripDelayTime[targetGUID] = nil
+            AC.Event.pendingBleeds[RIP_ID][targetGUID] = nil
         end
 
     -- 阿莎曼之怒/猛虎之怒回能，用于buff位满时的兜底判定
@@ -696,124 +857,35 @@ function AC.Event.GetGCD()
     return GetTime() - AC.Event.gcdTimer
 end
 
--- 获取当前目标是否有扫击效果
--- 注：优先使用Cursive插件，其次SuperWow支持更加准确
+-- 获取当前目标是否有自己的扫击
+-- 装了Nampower只认自己的施放和跳伤害；没装时退回目标光环检测
 function AC.Event.GetRakeDot()
-    -- 优先检测是否有Cursive插件（需要Nampower支持获取GUID）
-    if Cursive and Cursive.curses and AC.Event.nampowerEnabled then
-        local a, guid = UnitExists("target")
-        if guid then
-            return Cursive.curses:HasCurse("扫击", guid)
-        end
+    if AC.Event.nampowerEnabled then
+        local guid = GetUnitGuid("target")
+        return guid and AC.Event.HasMyBleed(RAKE_ID, guid) or false
     end
 
-    -- 未安装Nampower时使用原生光环检测降级。
-    if not AC.Event.nampowerEnabled then
-        local hasRakeBuff = AC.Lib.Buff("扫击", "target")
-        -- 如果没有扫击buff且上次扫击超过5秒，返回false强制补扫击
-        if not hasRakeBuff and (GetTime() - AC.Event.lastRakeTime) > 5 then
-            return false
-        end
-        return hasRakeBuff
-    end
-
-    -- 获取目标GUID，并确保其存在
-    local a, guid = UnitExists("target")
-    if not guid then
+    local hasRakeBuff = AC.Lib.Buff("扫击", "target")
+    -- 如果没有扫击buff且上次扫击超过5秒，返回false强制补扫击
+    if not hasRakeBuff and (GetTime() - AC.Event.lastRakeTime) > 5 then
         return false
     end
-
-    -- 0.3秒监测期里
-    if AC.Event.rakeDelayTime[guid] then
-        local timer = GetTime() - AC.Event.rakeDelayTime[guid]
-        if timer <= AC.Event.bleenCheckDelay then
-            -- 还在等待认证期
-            return AC.Event.GetRakeDotCheck(guid)
-        else
-            -- 已经过了认证期
-            AC.Event.rakeCheck[guid] = AC.Event.rakeDelayTime[guid]
-        end
-    end
-
-    local hasRake = AC.Event.GetRakeDotCheck(guid)
-    
-    -- 兜底逻辑：如果SuperWow检测不到扫击且上次扫击超过5秒，强制返回false
-    if not hasRake and (GetTime() - AC.Event.lastRakeTime) > 5 then
-        return false
-    end
-    
-    return hasRake
+    return hasRakeBuff
 end
 
-function AC.Event.GetRakeDotCheck(guid)
-    if AC.Event.rakeCheck[guid] then
-        local timer = GetTime() - AC.Event.rakeCheck[guid]
-        if timer < (AC.Config.rakeDuration - AC.Event.dotDurationDelay) then
-            return true
-        end
-    end
-
-    return false
-end
-
--- 获取当前目标是否有撕扯效果
--- 注：优先使用Cursive插件，其次SuperWow支持更加准确
+-- 获取当前目标是否有自己的撕扯
 function AC.Event.GetRipDot()
-    -- 优先检测是否有Cursive插件（需要Nampower支持获取GUID）
-    if Cursive and Cursive.curses and AC.Event.nampowerEnabled then
-        local a, guid = UnitExists("target")
-        if guid then
-            return Cursive.curses:HasCurse("撕扯", guid)
-        end
+    if AC.Event.nampowerEnabled then
+        local guid = GetUnitGuid("target")
+        return guid and AC.Event.HasMyBleed(RIP_ID, guid) or false
     end
 
-    -- 未安装Nampower时使用原生光环检测降级。
-    if not AC.Event.nampowerEnabled then
-        local hasRipBuff = AC.Lib.Buff("撕扯", "target")
-        -- 如果没有撕扯buff且上次撕扯超过10秒，返回false强制补撕扯
-        if not hasRipBuff and (GetTime() - AC.Event.lastRipTime) > 10 then
-            return false
-        end
-        return hasRipBuff
-    end
-
-    -- 获取目标GUID，并确保其存在
-    local a, guid = UnitExists("target")
-    if not guid then
+    local hasRipBuff = AC.Lib.Buff("撕扯", "target")
+    -- 如果没有撕扯buff且上次撕扯超过10秒，返回false强制补撕扯
+    if not hasRipBuff and (GetTime() - AC.Event.lastRipTime) > 10 then
         return false
     end
-
-    -- 0.3秒监测期里
-    if AC.Event.ripDelayTime[guid] then
-        local timer = GetTime() - AC.Event.ripDelayTime[guid]
-        if timer <= AC.Event.bleenCheckDelay then
-            -- 还在等待认证期
-            return AC.Event.GetRipDotCheck(guid)
-        else
-            -- 已经过了认证期
-            AC.Event.ripCheck[guid] = AC.Event.ripDelayTime[guid]
-        end
-    end
-
-    local hasRip = AC.Event.GetRipDotCheck(guid)
-    
-    -- 兜底逻辑：如果SuperWow检测不到撕扯且上次撕扯超过10秒，强制返回false
-    if not hasRip and (GetTime() - AC.Event.lastRipTime) > 10 then
-        return false
-    end
-    
-    return hasRip
-end
-
-function AC.Event.GetRipDotCheck(guid)
-    if AC.Event.ripCheck[guid] then
-        local timer = GetTime() - AC.Event.ripCheck[guid]
-        if timer < (AC.Config.ripDuration - AC.Event.dotDurationDelay) then
-            return true
-        end
-    end
-
-    return false
+    return hasRipBuff
 end
 
 

@@ -29,7 +29,7 @@
 -- 1. 游戏中输入 /cat 打开设置界面
 -- 2. 或者创建宏，在宏里填入"/script AutoCat()"，不包含引号
 -- 无参数强制打法类型，则通过配置来决定
--- 一键宏的技能模式，取值范围(1,2,3,4,5)，1=自动选择，2=仅进行背刺流打法，3=仅进行双流血打法，4=流血撕碎打法，5=流血撕碎(无变身)
+-- 一键宏的技能模式，取值范围(1,2,3,4,5)，1=自动选择，2=仅进行背刺流打法，3=仅进行双流血打法，4=流血撕碎打法(双流血，背面只用撕碎填充)，5=流血撕碎(无变身)
 -- 例如："/script AutoCat(2)"，只打背刺流
 -- 鸟德攻击请使用："/script AutoBird()" 或 "/autobird"
 -- -------------------------------------
@@ -413,7 +413,8 @@ AutoCat.Run = function(type)
 		AC.Lib.UseItemByName("献祭之油")
 	end
 
-	if combat and HandleT35Burst(useLowHealthBackstab or avoidDots) then
+	-- 纯背刺模式（2）也不打爆发流血
+	if combat and HandleT35Burst(useLowHealthBackstab or avoidDots or type == 2) then
 		return
 	end
 
@@ -433,7 +434,7 @@ AutoCat.Run = function(type)
 	elseif type == 3 then
 		AC.Combat.Bleed(true)		-- 双流血
 	elseif type == 4 then
-		AC.Combat.RendBleed()		-- 流血撕碎
+		AC.Combat.Bleed(true, true)	-- 流血撕碎：双流血，背面只用撕碎填充
 	elseif type == 5 then
 		AC.Combat.Bleed(false)		-- 流血撕碎
 	end
@@ -448,23 +449,14 @@ local TIGER_FURY_INTERVAL = 18
 -- 对外暴露：清除猛虎之怒计时（供其他插件调用）
 function AC.Combat.ClearTigerFuryTimer()
     AC.Combat.tigerFuryTimer = nil
-    AC.Combat.rendBleedTigerFuryTimer = nil
 end
 
 -- 对外暴露：获取猛虎之怒剩余计时（秒）
 function AC.Combat.GetTigerFuryRemaining()
-    local now = GetTime()
-    local bleedRemaining = 0
-    local rendBleedRemaining = 0
-
     if AC.Combat.tigerFuryTimer then
-        bleedRemaining = math.max(0, TIGER_FURY_INTERVAL - (now - AC.Combat.tigerFuryTimer))
+        return math.max(0, TIGER_FURY_INTERVAL - (GetTime() - AC.Combat.tigerFuryTimer))
     end
-    if AC.Combat.rendBleedTigerFuryTimer then
-        rendBleedRemaining = math.max(0, TIGER_FURY_INTERVAL - (now - AC.Combat.rendBleedTigerFuryTimer))
-    end
-
-    return bleedRemaining, rendBleedRemaining
+    return 0
 end
 
 local function IsEbonrocTarget()
@@ -486,7 +478,8 @@ local function CastReshiftAndClearTigerFuryTimer()
     return true
 end
 
-function AC.Combat.Bleed(useShapeshift)
+-- shredFiller：背面时只用撕碎填充（按能量算撕碎比爪击伤害高），正面仍用爪击
+function AC.Combat.Bleed(useShapeshift, shredFiller)
     -- 初始化计时器
     if not AC.Combat.t1 then AC.Combat.t1 = GetTime() - 12 end
     if not AC.Combat.tigerFuryTimer then AC.Combat.tigerFuryTimer = GetTime() - TIGER_FURY_INTERVAL end
@@ -505,6 +498,8 @@ function AC.Combat.Bleed(useShapeshift)
     local dmMana = AC.Lib.DriudMana()
     local gcdLeft = AC.Lib.GetSpellCooldown("愤怒")
     local isStealthed = AC.Lib.Buff("潜行")
+    local shredBehind = shredFiller and isBehind
+    local fillerEnergy = shredBehind and AC.Config.tearEnergy or AC.Config.clawEnergy
     -- Boss判断：使用统一的目标类型判断
     local isBoss = AC.Lib.IsBossTarget()
     -- 神像选择逻辑
@@ -550,6 +545,14 @@ function AC.Combat.Bleed(useShapeshift)
     if ripDot then bleedcount = bleedcount + 1 end
 
 
+    -- 节能施法的凶猛撕咬按满100能量算伤害，但照样吃掉身上全部能量：
+    -- 满星且能量低于20时比免费撕碎（浪费一星）划算；撕扯要补时让给撕扯
+    local ripWanted = not ripDot and targetHealth > AC.Options.rendValue and targetMaxHealth > 4000
+    if hasPredatorReveal and comboPoints >= 5 and myPower < 20 and not ripWanted and not ShouldHoldT35RipForBurst() then
+        CastSpellByName("凶猛撕咬")
+        return
+    end
+
     -- 清晰预兆触发时，在背面且三流血状态下优先撕碎
     if hasPredatorReveal and isBehind and bleedcount < 3 and not AC.Lib.Buff("血袭") then
         CastSpellByName("撕碎")
@@ -580,8 +583,15 @@ function AC.Combat.Bleed(useShapeshift)
     end
 
     -- 凶猛撕咬（满星消耗）
+    -- 撕咬35能量以外每多1点只加0.5%伤害（约8伤害），远不如撕碎/爪击；能量够"撕咬+填充"时先打填充
     if comboPoints >= 5 and myPower >= 35 and not ShouldHoldT35RipForBurst() then
-        CastSpellByName("凶猛撕咬")
+        if isBehind and myPower >= 35 + AC.Config.tearEnergy then
+            CastSpellByName("撕碎")
+        elseif not isBehind and myPower >= 35 + AC.Config.clawEnergy then
+            CastSpellByName("爪击")
+        else
+            CastSpellByName("凶猛撕咬")
+        end
         return
     end
 
@@ -591,14 +601,14 @@ function AC.Combat.Bleed(useShapeshift)
         return
     end
 
-    -- 高能量撕碎策略（能量富余时）
-    if isBehind and myPower >= 75 then
+    -- 高能量撕碎策略（能量富余时）；撕碎填充模式下够撕碎就打
+    if isBehind and myPower >= (shredFiller and AC.Config.tearEnergy or 75) then
         CastSpellByName("撕碎")
         return
     end
 
     -- 爪击填充空挡
-    if myPower >= AC.Config.clawEnergy or hasPredatorReveal then
+    if not shredBehind and (myPower >= AC.Config.clawEnergy or hasPredatorReveal) then
         CastSpellByName("爪击")
         return
     end
@@ -608,7 +618,7 @@ function AC.Combat.Bleed(useShapeshift)
        not AC.Lib.Buff("狂暴") and not hasPredatorReveal and not AC.Event.IsClearcastHidden() and
        not AC.Lib.Buff("自然变形") and
        not AC.Lib.Buff("裂隙诅咒") and
-       (myPower < AC.Config.clawEnergy - 24 or (AC.Combat.tigerFuryTimer and GetTime() - AC.Combat.tigerFuryTimer > 10 and myPower < AC.Config.rakeEnergy)) then
+       (myPower < fillerEnergy - 24 or (AC.Combat.tigerFuryTimer and GetTime() - AC.Combat.tigerFuryTimer > 10 and myPower < AC.Config.rakeEnergy)) then
         if useShapeshift then
             CastReshiftAndClearTigerFuryTimer()
         end
@@ -624,6 +634,20 @@ function AC.Combat.Bleed(useShapeshift)
         return
     end
 
+    -- GCD空转时用精灵火填充（不耗能量，有机会触发节能施法）；
+    -- 下一跳回能就够填充技能、且1秒内会到时不打，免得精灵火的GCD把填充往后推
+    if gcdLeft < 0.05 and myPower < fillerEnergy and
+        AC.Lib.CanFaerieFire("target") and
+        AC.Options.faerieFire == 1 and AC.Lib.SpellReady("精灵之火（野性）") and
+        not isStealthed then
+        local toNextTick = AC.Event.GetTimeToNextTick()
+        local tickGain = AC.Lib.Buff("狂暴") and 40 or 20
+        if myPower + tickGain < fillerEnergy or (toNextTick and toNextTick >= 0.9) then
+            CastSpellByName("精灵之火（野性）")
+            return
+        end
+    end
+
 
     
     -- 三星撕咬（已过9秒）
@@ -636,21 +660,22 @@ function AC.Combat.Bleed(useShapeshift)
     if AC.Lib.Buff("强化攻击") then
         if isBehind and myPower >= AC.Config.tearEnergy then
             CastSpellByName("撕碎")
-        else
+            return
+        elseif not shredBehind then
             CastSpellByName("爪击")
+            return
         end
-        return
     end
 
     -- 爪击填充空挡
-    if myPower >= AC.Config.clawEnergy then
+    if not shredBehind and myPower >= AC.Config.clawEnergy then
         CastSpellByName("爪击")
         return
     end
     
     -- 能量空挡时补精灵之火
-    if myPower < AC.Config.clawEnergy and
-       myPower >= AC.Config.clawEnergy - 20 and
+    if myPower < fillerEnergy and
+       myPower >= fillerEnergy - 20 and
        AC.Lib.CanFaerieFire("target") and
        not AC.Lib.Buff("精灵之火（野性）", "target") and
        AC.Options.faerieFire == 1 and
@@ -665,7 +690,6 @@ function AC.Combat.Backstab()
 
     local myPower = UnitMana("player")
     local dmMana = AC.Lib.DriudMana()
-    local energyConserve = AC.Event.GetRestoredEnergy()
     local comboPoints = GetComboPoints("target")
     local isBehind = AC.Event.CheckBehind(AC.Options.useUnitXP)
     local hasPredatorReveal = AC.Lib.Buff("节能施法")
@@ -686,6 +710,12 @@ function AC.Combat.Backstab()
         return
     end
 
+    -- 节能施法撕咬按满能量算伤害，满星低能量时比免费撕碎划算（同双流血）
+    if hasPredatorReveal and comboPoints >= 5 and myPower < 20 then
+        CastSpellByName("凶猛撕咬")
+        return
+    end
+
     -- 清晰预兆触发时，根据正反面选择撕碎/爪击
     if hasPredatorReveal then
         if isBehind then
@@ -697,9 +727,16 @@ function AC.Combat.Backstab()
         end
     end
 
-    -- 三星，无清晰预兆，再撕咬
-    if comboPoints > 2 and (myPower < 60 and not hasPredatorReveal) then
-        CastSpellByName("凶猛撕咬")
+    -- 满星撕咬（同双流血）：能量够"撕咬+填充"时先打填充
+    if comboPoints >= 5 and myPower >= 35 then
+        if isBehind and myPower >= 35 + AC.Config.tearEnergy then
+            CastSpellByName("撕碎")
+        elseif not isBehind and myPower >= 35 + AC.Config.clawEnergy then
+            CastSpellByName("爪击")
+        else
+            CastSpellByName("凶猛撕咬")
+        end
+        return
     end
 
     -- 根据正反面撕碎/爪击填充空挡
@@ -720,11 +757,16 @@ function AC.Combat.Backstab()
     --         CastSpellByName("猎豹形态(变形)")
     --     end
     -- end
-    if dmMana >= AC.Config.shapeshiftMana and energyConserve < 1.7
+    -- 能量差一跳（20）以上才够撕碎时才重整，否则等一跳就能撕碎；
+    -- 重整会顶掉猛虎，猛虎没跳够9秒时只在能量见底才重整
+    local tigerFuryAge = GetTime() - AC.Combat.tigerFuryTimer
+    local tigerFuryFresh = AC.Options.tigerFury == 1 and tigerFuryAge < 9
+    if dmMana >= AC.Config.shapeshiftMana and gcdLeft < 0.05
        and not AC.Lib.Buff("狂暴") and not hasPredatorReveal and not AC.Event.IsClearcastHidden()
        and not AC.Lib.Buff("自然变形")
        and not AC.Lib.Buff("裂隙诅咒")
-       and myPower < AC.Config.tearEnergy - 20 then
+       and myPower < AC.Config.tearEnergy - 20
+       and (not tigerFuryFresh or myPower < 10) then
         CastReshiftAndClearTigerFuryTimer()
     end
 
@@ -734,119 +776,6 @@ function AC.Combat.Backstab()
        and not AC.Lib.Buff("精灵之火（野性）", "target")
        and AC.Options.faerieFire == 1
        and AC.Lib.SpellReady("精灵之火（野性）") then
-        CastSpellByName("精灵之火（野性）")
-    end
-end
-
--- 流血撕碎攻击流程
-AC.Combat.rendBleedT1 = nil
-AC.Combat.rendBleedTigerFuryTimer = nil
-
-function AC.Combat.RendBleed()
-    -- 初始化计时器
-    if not AC.Combat.rendBleedT1 then AC.Combat.rendBleedT1 = GetTime() - 12 end
-    if not AC.Combat.rendBleedTigerFuryTimer then AC.Combat.rendBleedTigerFuryTimer = GetTime() - TIGER_FURY_INTERVAL end
-    
-    -- 获取当前状态
-    local targetHealth = UnitHealth("target")
-    local targetMaxHealth = UnitHealthMax("target")
-    -- 使用AutoCat的DOT检测系统
-    local rakeDot = AC.Event.GetRakeDot()
-    local ripDot = AC.Event.GetRipDot()
-    local myPower = UnitMana("player")
-    local comboPoints = GetComboPoints("target")
-    local isBehind = AC.Event.CheckBehind(AC.Options.useUnitXP)
-    local hasPredatorReveal = AC.Lib.Buff("节能施法")
-    local dmMana = AC.Lib.DriudMana()
-    local gcdLeft = AC.Lib.GetSpellCooldown("愤怒")
-    
-    -- 神像选择逻辑
-    if AC.Options.idolDance == 1 then
-        -- 流血撕碎流直接装备撕裂神像
-        if not AC.Lib.CheckInventoryItemName(18, "撕裂神像") then
-            UseItemByName("撕裂神像")
-        end
-    end
-    
-    -- 保持猛虎之怒（固定18秒计时版本，不依赖Buff检测）
-    if AC.Options.tigerFury == 1 and myPower >= 30 and (GetTime() - AC.Combat.rendBleedTigerFuryTimer) >= TIGER_FURY_INTERVAL then
-        CastSpellByName("猛虎之怒")
-        AC.Combat.rendBleedTigerFuryTimer = GetTime()
-        return
-    end
-
-    -- 计算流血状态数量（用于清晰预兆判断）
-    local bleedcount = 0
-    if rakeDot then bleedcount = bleedcount + 1 end
-    if ripDot then bleedcount = bleedcount + 1 end
-
-
-    -- 清晰预兆触发时，在背面且三流血状态下优先撕碎
-    if hasPredatorReveal and isBehind and bleedcount < 3 and not AC.Lib.Buff("血袭") then
-        CastSpellByName("撕碎")
-        return
-    end
-
-    -- 补扫击
-    if not rakeDot and myPower >= AC.Config.rakeEnergy and not AC.Lib.Buff("血袭") then
-        AC.Combat.MarkT35NormalRake()
-        CastSpellByName("扫击")
-        return
-    end
-    
-    -- 补撕扯
-    if not ripDot and comboPoints > 0 and targetHealth > AC.Options.rendValue and targetMaxHealth > 4000 and (myPower >= 30 or hasPredatorReveal) then
-        AC.Combat.MarkT35NormalRip()
-        CastSpellByName("撕扯")
-        AC.Combat.rendBleedT1 = GetTime()
-        return
-    end
-    
-    -- 凶猛撕咬（满星消耗）
-    if comboPoints >= 5 and myPower >= 35 and not ShouldHoldT35RipForBurst() then
-        CastSpellByName("凶猛撕咬")
-        return
-    end
-
-    -- 撕裂神像触发时撕碎
-    if isBehind and AC.Lib.Buff("撕裂神像") and (myPower >= AC.Config.tearEnergy or hasPredatorReveal) then
-        CastSpellByName("撕碎")
-        return
-    end
-    
-    -- 三星撕咬（已过9秒）
-    if comboPoints > 2 and myPower < 60 and not hasPredatorReveal and GetTime() - AC.Combat.rendBleedT1 > 9 then
-        CastSpellByName("凶猛撕咬")
-        return
-    end
-
-    -- 高能量撕碎策略（能量富余时）
-    if isBehind and myPower >= 75 then
-        CastSpellByName("撕碎")
-        return
-    end
-    
-    -- 爪击填充空挡
-    if myPower >= AC.Config.clawEnergy or hasPredatorReveal then
-        CastSpellByName("爪击")
-        return
-    end
-
-    -- 变身回能逻辑
-    if dmMana >= AC.Config.shapeshiftMana and
-        not AC.Lib.Buff("狂暴") and not hasPredatorReveal and not AC.Event.IsClearcastHidden() and
-        not AC.Lib.Buff("自然变形") and
-        not AC.Lib.Buff("裂隙诅咒") and
-        (myPower < AC.Config.clawEnergy - 24 or (AC.Combat.rendBleedTigerFuryTimer and GetTime() - AC.Combat.rendBleedTigerFuryTimer > 10 and myPower < AC.Config.rakeEnergy)) then
-        CastReshiftAndClearTigerFuryTimer()
-        return
-    end
-    
-    -- 补精灵之火（能量不足时的填充）
-    if AC.Lib.CanFaerieFire("target") and
-        not AC.Lib.Buff("精灵之火（野性）", "target") and
-        AC.Options.faerieFire == 1 and AC.Lib.SpellReady("精灵之火（野性）") and
-        myPower < 30 then
         CastSpellByName("精灵之火（野性）")
     end
 end
