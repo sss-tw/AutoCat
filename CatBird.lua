@@ -266,9 +266,9 @@ function Bird:CastAll()
 			if AC.Options.bird.combat.otInvulnerability then
 				local hasLimitedInvulBuff = AC.Lib.Buff("无敌")
 				if not hasLimitedInvulBuff then
-					-- 直接使用有限无敌药水，不检查CD
-					AC.Lib.UseItemByName("有限无敌药水")
-					self:DebugPrint("OT检测到，直接使用有限无敌药水")
+					if AC.Lib.UseLimitedInvulnerabilityPotion() then
+						self:DebugPrint("OT检测到，使用有限无敌药水")
+					end
 				end
 			end
 		end
@@ -336,6 +336,25 @@ function Bird:CastAll()
 				end
 			end
 			-- 注意：这里不return，继续往下走
+		end
+	end
+
+	-- 3. 药水（大蓝与加速药水共享药水冷却，大蓝优先）
+	if combat and UnitExists("target") and UnitCanAttack("player", "target") then
+		local targetType = AC.Lib.GetTargetType()
+		local manaPotionMode = AC.Options.bird.mana.manaPotion
+		local manaPotionValue = AC.Options.bird.mana.manaPotionValue or 2000
+		local manaPotionEnabled = manaPotionMode == "use"
+			or (manaPotionMode == "boss" and targetType == "boss")
+			or (manaPotionMode == "trash" and targetType == "trash")
+		if manaPotionEnabled and mana < manaPotionValue and AC.Lib.UseItemByName("特效法力药水") then
+			self:DebugPrint("法力不足(%d < %d)，使用特效法力药水", mana, manaPotionValue)
+		else
+			local hastePotionMode = AC.Options.bird.combat.hastePotion
+			if (hastePotionMode == "use" or (hastePotionMode == "boss" and targetType == "boss"))
+				and AC.Lib.UseItemByName("加速药水") then
+				self:DebugPrint("使用加速药水")
+			end
 		end
 	end
 
@@ -426,6 +445,44 @@ function Bird:IsInMoonkinForm()
 	end
 	
 	return false
+end
+
+-- 日蚀切换：只停当前这次星火，等下一次按键确认读条结束后再出手。
+local lastStoppedStarfire
+local function WaitForSolarCast()
+	local castKey
+	if type(GetCastInfo) == "function" then
+		-- NP 没有活动读条时，不能再用旧的 SPELLCAST_START 覆盖它。
+		local cast = GetCastInfo()
+		if not cast or (cast.castRemainingMs or 0) <= 0 then
+			return false
+		end
+		if cast.castType ~= 0 then
+			return true
+		end
+		local name = GetSpellRecField and GetSpellRecField(cast.spellId, "name")
+		if cast.spellId ~= 25298 and name ~= "星火术" and name ~= "Starfire" then
+			return true
+		end
+		-- NP 会复用返回的表，只保存本次施法的标识。
+		castKey = cast.castId or cast.castStartS
+	else
+		-- 无 NP 时只认仍在施法的事件状态，开始时间仅用于去重。
+		if not AC.Event.playerCasting then
+			return false
+		end
+		local name = AC.Event.playerCastingSpell
+		if name ~= "星火术" and name ~= "Starfire" then
+			return true
+		end
+		castKey = AC.Event.lastPlayerCastStartTime
+	end
+
+	if castKey and castKey ~= lastStoppedStarfire and SpellStopCasting then
+		lastStoppedStarfire = castKey
+		SpellStopCasting()
+	end
+	return true
 end
 
 -- 鸟德战斗流程（DruidBird技能释放逻辑 + AutoCat buff判断）
@@ -656,53 +713,11 @@ function Bird:BirdCombatFlow()
 	local hasLunarEclipse = AC.Lib.Buff("月蚀")
 	
 	if hasSolarEclipse then
-		local solarTimeLeft = self:GetBuffTimeLeft("日蚀")
-		local wrathCastTime = 1.5  -- 愤怒基础施法时间
-
-		-- 进入日蚀时，如果还在读星火术则立刻打断，切换到日蚀节奏
-		local eventCastingActive = AC.Event and AC.Event.playerCasting
-		local eventCastingSpell = (AC.Event and AC.Event.playerCastingSpell) or ""
-		local lastStartSpell = (AC.Event and AC.Event.lastPlayerCastStartSpell) or ""
-		local lastStartTime = (AC.Event and AC.Event.lastPlayerCastStartTime) or 0
-		local lastStartAge = GetTime() - lastStartTime
-		local eventSpellIsStarfire = string.find(eventCastingSpell, "星火") or string.find(eventCastingSpell, "Starfire")
-		local recentStartIsStarfire = (string.find(lastStartSpell, "星火") or string.find(lastStartSpell, "Starfire")) and lastStartAge < 3.5
-		self:DebugPrint("日蚀打断检测(事件)：active=%s spell=[%s] last=[%s] age=%.2f", tostring(eventCastingActive), tostring(eventCastingSpell), tostring(lastStartSpell), lastStartAge)
-		if (eventCastingActive and eventSpellIsStarfire or recentStartIsStarfire) and SpellStopCasting then
-			SpellStopCasting()
-
-			-- 某些端里首帧打断会被吞，0.05秒后再补一次（不使用任何位移）
-			if not self.DelayedStopCastFrame then
-				self.DelayedStopCastFrame = CreateFrame("Frame")
-			end
-			local stopFrame = self.DelayedStopCastFrame
-			local elapsed = 0
-			stopFrame:SetScript("OnUpdate", function()
-				elapsed = elapsed + (arg1 or 0)
-				if elapsed < 0.05 then
-					return
-				end
-				stopFrame:SetScript("OnUpdate", nil)
-				if SpellStopCasting then
-					SpellStopCasting()
-				end
-			end)
-
-			if TrySwarmBeforeWrath("进入日蚀打断后") then
-				return
-			end
-			CastWrathOrFallback("进入日蚀打断后")
-			self:DebugPrint("进入日蚀：事件判定星火读条，执行双次打断并切愤怒（current=[%s] last=[%s]）", eventCastingSpell, lastStartSpell)
+		if WaitForSolarCast() then
 			return
 		end
-		self:DebugPrint("日蚀未打断(事件)：eventMatch=%s recentMatch=%s spellStop=%s",
-			tostring(not not eventSpellIsStarfire and eventCastingActive), tostring(not not recentStartIsStarfire), tostring(not not SpellStopCasting))
-		
-		-- 自然恩典减少0.5秒施法时间
-		if AC.Lib.Buff("自然恩典") then
-			wrathCastTime = wrathCastTime - 0.5
-		end
-		
+
+		local solarTimeLeft = self:GetBuffTimeLeft("日蚀")
 		-- 日蚀期间专注愤怒（愤怒不需要神像）
 		if TrySwarmBeforeWrath("日蚀") then
 			return
@@ -888,39 +903,6 @@ function Bird:IsSpellReadyByName(spellName)
 	return false, "cooldown"
 end
 
--- 延迟自动落点（鼠标中心，兼容1.12：有时Cast后当帧还未进入SpellIsTargeting）
-function Bird:TryAutoTargetHurricane()
-	if not self.HurricaneTargetFrame then
-		self.HurricaneTargetFrame = CreateFrame("Frame")
-	end
-
-	local frame = self.HurricaneTargetFrame
-	local bird = self
-	bird.HurricaneTargetElapsed = 0
-	bird.HurricaneTargetTries = 0
-
-	frame:SetScript("OnUpdate", function()
-		local elapsed = arg1 or 0.05
-		bird.HurricaneTargetElapsed = bird.HurricaneTargetElapsed + elapsed
-		if bird.HurricaneTargetElapsed < 0.03 then
-			return
-		end
-		bird.HurricaneTargetElapsed = 0
-		bird.HurricaneTargetTries = bird.HurricaneTargetTries + 1
-
-		if SpellIsTargeting and SpellIsTargeting() and CameraOrSelectOrMoveStart and CameraOrSelectOrMoveStop then
-			-- 使用客户端内建的世界点击流程，按鼠标当前位置确认落点
-			CameraOrSelectOrMoveStart()
-			CameraOrSelectOrMoveStop()
-		end
-
-		-- 成功落点（不再处于选圈状态）或达到最大重试次数后停止轮询
-		if (SpellIsTargeting and not SpellIsTargeting()) or bird.HurricaneTargetTries >= 30 then
-			frame:SetScript("OnUpdate", nil)
-		end
-	end)
-end
-
 -- 鸟德手动命令：有限无敌药水 -> 饰品 -> 飓风（鼠标为圆心）
 function Bird:ExecuteHurricaneCombo()
 	-- 正在读条/引导时不重复执行，避免重复触发
@@ -967,12 +949,7 @@ function Bird:ExecuteHurricaneCombo()
 		CastSpellByName("飓风")
 	end
 
-	-- 先尝试当帧鼠标落点，再用短时重试兜底，避免只出圈不释放
-	if SpellIsTargeting and SpellIsTargeting() and CameraOrSelectOrMoveStart and CameraOrSelectOrMoveStop then
-		CameraOrSelectOrMoveStart()
-		CameraOrSelectOrMoveStop()
-	end
-	self:TryAutoTargetHurricane()
+	AC.Lib.ConfirmGroundTargetAtCursor()
 end
 
 -- 注册鸟德斜杠命令

@@ -421,6 +421,104 @@ function AC.Lib.UseItemByName(itemName)
 	return true
 end
 
+-- 以鼠标当前位置确认地面落点（兼容1.12：有时施放后当帧还未进入SpellIsTargeting，需短时重试）
+function AC.Lib.ConfirmGroundTargetAtCursor()
+	if SpellIsTargeting and SpellIsTargeting() and CameraOrSelectOrMoveStart and CameraOrSelectOrMoveStop then
+		CameraOrSelectOrMoveStart()
+		CameraOrSelectOrMoveStop()
+	end
+
+	if not AC.GroundTargetFrame then
+		AC.GroundTargetFrame = CreateFrame("Frame")
+	end
+	local frame = AC.GroundTargetFrame
+	local elapsed = 0
+	local tries = 0
+
+	frame:SetScript("OnUpdate", function()
+		elapsed = elapsed + (arg1 or 0.05)
+		if elapsed < 0.03 then
+			return
+		end
+		elapsed = 0
+		tries = tries + 1
+
+		if SpellIsTargeting and SpellIsTargeting() and CameraOrSelectOrMoveStart and CameraOrSelectOrMoveStop then
+			CameraOrSelectOrMoveStart()
+			CameraOrSelectOrMoveStop()
+		end
+
+		if (SpellIsTargeting and not SpellIsTargeting()) or tries >= 30 then
+			frame:SetScript("OnUpdate", nil)
+		end
+	end)
+end
+
+-- 当前激活的变形栏序号，没有变形时返回nil
+function AC.Lib.GetActiveFormIndex()
+	if not GetNumShapeshiftForms then
+		return nil
+	end
+	for i = 1, GetNumShapeshiftForms() do
+		local _, _, isActive = GetShapeshiftFormInfo(i)
+		if isActive then
+			return i
+		end
+	end
+	return nil
+end
+
+local function ThrowItemNow(itemName)
+	if not AC.Lib.UseItemByName(itemName) then
+		DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96AutoCat:|r 背包里没有[" .. itemName .. "]或该物品冷却中")
+		return false
+	end
+	AC.Lib.ConfirmGroundTargetAtCursor()
+	return true
+end
+
+-- 在鼠标处使用投掷类物品；猫/熊形态（能量/怒气）下先取消变形，回到人形态后再投掷
+function AC.Lib.ThrowItemAtCursor(itemName)
+	if not itemName or itemName == "" then
+		return false
+	end
+	if (CastingBarFrame and (CastingBarFrame.casting or CastingBarFrame.channeling))
+		or (SpellIsTargeting and SpellIsTargeting()) then
+		return false
+	end
+	if not AC.Lib.HasItemInBag(itemName) then
+		DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96AutoCat:|r 背包里没有[" .. itemName .. "]")
+		return false
+	end
+
+	local powerType = UnitPowerType("player")
+	if powerType ~= 1 and powerType ~= 3 then
+		return ThrowItemNow(itemName)
+	end
+
+	local formIndex = AC.Lib.GetActiveFormIndex()
+	if not formIndex then
+		return false
+	end
+	CastShapeshiftForm(formIndex)
+
+	if not AC.ThrowItemFrame then
+		AC.ThrowItemFrame = CreateFrame("Frame")
+	end
+	local frame = AC.ThrowItemFrame
+	local waited = 0
+	frame:SetScript("OnUpdate", function()
+		waited = waited + (arg1 or 0.05)
+		if UnitPowerType("player") == 0 then
+			frame:SetScript("OnUpdate", nil)
+			ThrowItemNow(itemName)
+		elseif waited > 1.5 then
+			frame:SetScript("OnUpdate", nil)
+		end
+	end)
+	return true
+end
+
 -- 德鲁伊刷新特性状态
 function AC.Lib.DriudRefreshInfo()
 	-- 非德鲁伊，则无效执行
@@ -894,6 +992,27 @@ function AC.Lib.IsTargetInRange()
 		-- 回退到原有的距离判断
 		return CheckInteractDistance("target", 3)  -- 近战交互距离
 	end
+end
+
+-- 检查敌对目标是否在指定码数内；没有UnitXP时退回交易距离（约11码）判断
+function AC.Lib.IsTargetWithin(yards)
+	if not UnitExists("target") or UnitIsDead("target") or not UnitCanAttack("player", "target") then
+		return false
+	end
+
+	if AC.Event.UnitXP_SP3 then
+		local distance = UnitXP("distanceBetween", "player", "target")
+		return (distance and distance <= yards) and true or false
+	end
+	return CheckInteractDistance("target", 2) and true or false
+end
+
+-- 有限无敌药水只在目标怪物距离自己15码内时使用
+function AC.Lib.UseLimitedInvulnerabilityPotion()
+	if not AC.Lib.IsTargetWithin(15) then
+		return false
+	end
+	return AC.Lib.UseItemByName("有限无敌药水")
 end
 
 -- 检查玩家是否在移动（需要UnitXP SP3或Nampower，都没有时视为未移动）

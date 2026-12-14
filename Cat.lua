@@ -794,6 +794,7 @@ SlashCmdList["AUTOCAT"] = function(msg)
         DEFAULT_CHAT_FRAME:AddMessage("|cFF00FF00AutoCat:|r /autocat config - 打开设置画面")
         DEFAULT_CHAT_FRAME:AddMessage("|cFF00FF00AutoCat:|r /autocat [1-4] - 执行指定战斗模式")
         DEFAULT_CHAT_FRAME:AddMessage("|cFF00FF00AutoCat:|r /autocat debug on|off - 调试开关")
+        DEFAULT_CHAT_FRAME:AddMessage("|cFF00FF00AutoCat:|r /autothrow 物品名 - 在鼠标处使用投掷物品（猫/熊先回人形）")
     elseif msg == "debug on" then
         Cat:SetDebugging(true)
     elseif msg == "debug off" then
@@ -836,4 +837,23 @@ SlashCmdList["AUTOCAT"] = function(msg)
         -- 调用AutoCat.Run函数，传入可能的参数
         AutoCat.Run(param)
     end
+end
+
+-- 在鼠标处使用投掷类物品：/autothrow 物品名（也可以拖入物品链接）
+SLASH_AUTOCATTHROW1 = "/autothrow"
+SLASH_AUTOCATTHROW2 = "/athrow"
+
+SlashCmdList["AUTOCATTHROW"] = function(msg)
+    local itemName = msg or ""
+    local _, _, linkName = string.find(itemName, "%[(.-)%]")
+    if linkName then
+        itemName = linkName
+    end
+    itemName = string.gsub(itemName, "^%s+", "")
+    itemName = string.gsub(itemName, "%s+$", "")
+    if itemName == "" then
+        DEFAULT_CHAT_FRAME:AddMessage("|cFF00FF00AutoCat:|r 用法：/autothrow 物品名，例如 /autothrow 致密炸药")
+        return
+    end
+    AC.Lib.ThrowItemAtCursor(itemName)
 end

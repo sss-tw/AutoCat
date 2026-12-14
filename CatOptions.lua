@@ -108,6 +108,7 @@ local defaultConfig = {
 			otInvulnerability = true,    -- OT吃有限无敌
 			trashOnlyMoonfireWrath = false,  -- 小怪模式不打虫群
 			idol_dance = true,           -- 是否自动使用神像舞
+			hastePotion = "none",        -- 加速药水：none/boss/use
 		},
 		-- AOE设置（手动飓风连招）
 		aoe = {
@@ -121,6 +122,8 @@ local defaultConfig = {
 			activateValue = 1000,        -- 激活触发法力阈值
 			consumable = false,          -- 自动使用草药茶/符文
 			consumableValue = 3000,       -- 草药茶/符文触发法力阈值
+			manaPotion = "none",         -- 特效法力药水：none/trash/boss/use
+			manaPotionValue = 2000,      -- 特效法力药水触发法力阈值
 		},
 	}
 }
@@ -579,6 +582,22 @@ function Cat:OnInitialize()
 							self:ApplyConfig()
 						end
 					},
+					haste_potion = {
+						type = "text",
+						name = "自动吃加速药水",
+						desc = "战斗中加速药水的使用策略",
+						order = 4.5,
+						get = function() return self.db.profile.bird.combat.hastePotion end,
+						set = function(value)
+							self.db.profile.bird.combat.hastePotion = value
+							self:ApplyConfig()
+						end,
+						validate = {
+							["none"] = "不吃",
+							["boss"] = "仅boss",
+							["use"] = "总是吃"
+						}
+					},
 					aoe_header = {
 						type = "header",
 						name = "AOE设置（指向鼠标施放飓风）",
@@ -669,6 +688,37 @@ function Cat:OnInitialize()
 						get = function() return self.db.profile.bird.mana.consumableValue end,
 						set = function(value) 
 							self.db.profile.bird.mana.consumableValue = value
+							self:ApplyConfig()
+						end
+					},
+					mana_potion = {
+						type = "text",
+						name = "没蓝吃大蓝",
+						desc = "法力不足时特效法力药水的使用策略",
+						order = 14,
+						get = function() return self.db.profile.bird.mana.manaPotion end,
+						set = function(value)
+							self.db.profile.bird.mana.manaPotion = value
+							self:ApplyConfig()
+						end,
+						validate = {
+							["none"] = "不吃",
+							["trash"] = "仅小怪",
+							["boss"] = "仅boss",
+							["use"] = "总是吃"
+						}
+					},
+					mana_potion_value = {
+						type = "range",
+						name = "大蓝触发法力",
+						desc = "当法力低于此值时使用特效法力药水",
+						order = 15,
+						min = 300,
+						max = 7000,
+						step = 100,
+						get = function() return self.db.profile.bird.mana.manaPotionValue end,
+						set = function(value)
+							self.db.profile.bird.mana.manaPotionValue = value
 							self:ApplyConfig()
 						end
 					}
@@ -1258,7 +1308,8 @@ function Cat:ApplyConfig()
         combat = {
             otInvulnerability = self.db.profile.bird.combat.otInvulnerability,
             trashOnlyMoonfireWrath = self.db.profile.bird.combat.trashOnlyMoonfireWrath,
-            idolDance = self.db.profile.bird.combat.idol_dance and 1 or 0
+            idolDance = self.db.profile.bird.combat.idol_dance and 1 or 0,
+            hastePotion = self.db.profile.bird.combat.hastePotion or "none"
         },
         aoe = {
             usePotion = self.db.profile.bird.aoe.usePotion,
@@ -1269,7 +1320,9 @@ function Cat:ApplyConfig()
             autoActivate = self.db.profile.bird.mana.autoActivate,
             activateValue = self.db.profile.bird.mana.activateValue,
             consumable = self.db.profile.bird.mana.consumable,
-            consumableValue = self.db.profile.bird.mana.consumableValue
+            consumableValue = self.db.profile.bird.mana.consumableValue,
+            manaPotion = self.db.profile.bird.mana.manaPotion or "none",
+            manaPotionValue = self.db.profile.bird.mana.manaPotionValue or 2000
         }
     }
 end
