@@ -106,7 +106,11 @@ local defaultConfig = {
 		-- 战斗设置
 		combat = {
 			otInvulnerability = true,    -- OT吃有限无敌
-			trashOnlyMoonfireWrath = false,  -- 小怪模式不打虫群
+			lowHealthNoSwarm = false,    -- 目标低血量时不打虫群
+			lowHealthNoSwarmThreshold = 100000, -- 低血量不打虫群触发阈值
+			multiDot = true,             -- 给名单里的非目标小怪补虫群/月火
+			sanvControl = true,          -- 桑夫·塔斯达尔战斗自动选目标
+			multiDotNames = "疫病石像鬼,缝合喷吐者,缝补傀儡,骑士,战车,主教,鲁普图兰的碎块,摇摇欲坠的流放者,恶魔之心,红枭,蓝枭",
 			idol_dance = true,           -- 是否自动使用神像舞
 			hastePotion = "none",        -- 加速药水：none/boss/use
 		},
@@ -560,14 +564,62 @@ function Cat:OnInitialize()
 							self:ApplyConfig()
 						end
 					},
-					trash_only_moonfire_wrath = {
+					low_health_no_swarm = {
 						type = "toggle",
-						name = "小怪不打虫群",
-						desc = "当目标为小怪时启用小怪模式（不补虫群）",
+						name = "低血量不打虫群",
+						desc = "目标当前血量低于设定值时不补虫群，与是否Boss无关",
 						order = 3,
-						get = function() return self.db.profile.bird.combat.trashOnlyMoonfireWrath end,
-						set = function(value) 
-							self.db.profile.bird.combat.trashOnlyMoonfireWrath = value
+						get = function() return self.db.profile.bird.combat.lowHealthNoSwarm end,
+						set = function(value)
+							self.db.profile.bird.combat.lowHealthNoSwarm = value
+							self:ApplyConfig()
+						end
+					},
+					low_health_no_swarm_threshold = {
+						type = "range",
+						name = "不打虫群血量",
+						desc = "目标当前血量低于该值时不补虫群",
+						order = 3.05,
+						min = 10000,
+						max = 200000,
+						step = 10000,
+						get = function() return self.db.profile.bird.combat.lowHealthNoSwarmThreshold end,
+						set = function(value)
+							self.db.profile.bird.combat.lowHealthNoSwarmThreshold = value
+							self:ApplyConfig()
+						end
+					},
+					multi_dot = {
+						type = "toggle",
+						name = "非目标小怪补DoT",
+						desc = "战斗中给周围已进战斗、名字在名单里的非当前目标小怪先补虫群再补月火，不切换目标（需要SuperWoW）",
+						order = 3.1,
+						get = function() return self.db.profile.bird.combat.multiDot end,
+						set = function(value)
+							self.db.profile.bird.combat.multiDot = value
+							self:ApplyConfig()
+						end
+					},
+					sanv_control = {
+						type = "toggle",
+						name = "村长战斗自动选目标",
+						desc = "桑夫·塔斯达尔战斗：看到德莱尼虚无行者就补DoT；打不到村长时依次选朝圣者/裂隙追踪者、失落裂隙的德莱尼人；从不选失落暗影的德莱尼人（需要SuperWoW）",
+						order = 3.15,
+						get = function() return self.db.profile.bird.combat.sanvControl end,
+						set = function(value)
+							self.db.profile.bird.combat.sanvControl = value
+							self:ApplyConfig()
+						end
+					},
+					multi_dot_names = {
+						type = "text",
+						name = "补DoT小怪名单",
+						desc = "用逗号分隔的怪物名字",
+						usage = "<名字,名字,...>",
+						order = 3.2,
+						get = function() return self.db.profile.bird.combat.multiDotNames end,
+						set = function(value)
+							self.db.profile.bird.combat.multiDotNames = value
 							self:ApplyConfig()
 						end
 					},
@@ -1307,7 +1359,11 @@ function Cat:ApplyConfig()
     AutoCat.Options.bird = {
         combat = {
             otInvulnerability = self.db.profile.bird.combat.otInvulnerability,
-            trashOnlyMoonfireWrath = self.db.profile.bird.combat.trashOnlyMoonfireWrath,
+            lowHealthNoSwarm = self.db.profile.bird.combat.lowHealthNoSwarm,
+            lowHealthNoSwarmThreshold = self.db.profile.bird.combat.lowHealthNoSwarmThreshold or 100000,
+            multiDot = self.db.profile.bird.combat.multiDot,
+            multiDotNames = self.db.profile.bird.combat.multiDotNames,
+            sanvControl = self.db.profile.bird.combat.sanvControl,
             idolDance = self.db.profile.bird.combat.idol_dance and 1 or 0,
             hastePotion = self.db.profile.bird.combat.hastePotion or "none"
         },

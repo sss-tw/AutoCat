@@ -485,8 +485,478 @@ local function WaitForSolarCast()
 	return true
 end
 
+-- 非目标小怪补DoT：按GUID施法（SuperWoW），当前目标不变。
+local MULTIDOT_DURATION = 18
+local MULTIDOT_RETRY = 2
+local MULTIDOT_MIN_HP_PCT = 30
+local multiDotSeen = {}
+local multiDotMine = {}
+local multiDotTried = {}
+local multiDotNameText, multiDotNameSet
+-- 某些怪在另一种怪出现后就不该再打（本场战斗内有效）
+local MULTIDOT_STOP_AFTER = {
+	["摇摇欲坠的流放者"] = "鲁普图兰的碎块",
+}
+local MULTIDOT_STOP_TRIGGER = {}
+for _, trigger in pairs(MULTIDOT_STOP_AFTER) do
+	MULTIDOT_STOP_TRIGGER[trigger] = true
+end
+local multiDotAppeared = {}
+-- 朝向/视线失败的怪：转身或走位之前不再尝试
+local MULTIDOT_BLOCK_TIME = 5
+local MULTIDOT_TURN_RAD = 0.3
+local multiDotBlocked = {}
+local multiDotLastCast = { guid = nil, time = 0 }
+
+local minimapArrow, minimapArrowSearched
+local function GetPlayerFacingRad()
+	if not minimapArrow then
+		if minimapArrowSearched then
+			return nil
+		end
+		minimapArrowSearched = true
+		local children = { Minimap:GetChildren() }
+		for i = 1, table.getn(children) do
+			local child = children[i]
+			if child:IsObjectType("Model") and not child:GetName() and child:GetModel()
+				and string.find(string.lower(child:GetModel()), "minimaparrow") then
+				minimapArrow = child
+				break
+			end
+		end
+		if not minimapArrow then
+			return nil
+		end
+	end
+	return minimapArrow:GetFacing()
+end
+
+local function GetPlayerPos()
+	if type(UnitPosition) == "function" then
+		local x, y = UnitPosition("player")
+		return x, y
+	end
+end
+
+local function IsMultiDotBlocked(guid)
+	local b = multiDotBlocked[guid]
+	if not b then
+		return false
+	end
+	if GetTime() - b.time > MULTIDOT_BLOCK_TIME then
+		multiDotBlocked[guid] = nil
+		return false
+	end
+	local facing = GetPlayerFacingRad()
+	if facing and b.facing then
+		local diff = math.abs(facing - b.facing)
+		if diff > math.pi then
+			diff = 2 * math.pi - diff
+		end
+		if diff > MULTIDOT_TURN_RAD then
+			multiDotBlocked[guid] = nil
+			return false
+		end
+	end
+	local x, y = GetPlayerPos()
+	if x and b.x and (x - b.x) * (x - b.x) + (y - b.y) * (y - b.y) > 4 then
+		multiDotBlocked[guid] = nil
+		return false
+	end
+	return true
+end
+
+local multiDotFrame = CreateFrame("Frame")
+pcall(multiDotFrame.RegisterEvent, multiDotFrame, "UNIT_CASTEVENT")
+pcall(multiDotFrame.RegisterEvent, multiDotFrame, "UNIT_COMBAT_GUID")
+pcall(multiDotFrame.RegisterEvent, multiDotFrame, "SPELL_MISS_SELF")
+multiDotFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+multiDotFrame:RegisterEvent("UI_ERROR_MESSAGE")
+
+local function MultiDotSpellName(spellId)
+	local spellName
+	if type(GetSpellNameAndRankForId) == "function" then
+		spellName = GetSpellNameAndRankForId(spellId)
+	end
+	if not spellName and type(SpellInfo) == "function" then
+		spellName = SpellInfo(spellId)
+	end
+	return spellName
+end
+
+multiDotFrame:SetScript("OnEvent", function()
+	if event == "PLAYER_REGEN_ENABLED" then
+		multiDotSeen = {}
+		multiDotMine = {}
+		multiDotTried = {}
+		multiDotAppeared = {}
+		multiDotBlocked = {}
+		return
+	end
+	-- 只把紧跟在补DoT之后的朝向/视线错误算到那只怪头上
+	if event == "UI_ERROR_MESSAGE" then
+		local last = multiDotLastCast
+		if last.guid and GetTime() - last.time < 0.4
+			and (arg1 == SPELL_FAILED_NOT_READY or arg1 == ERR_SPELL_COOLDOWN) then
+			multiDotTried[last.key] = nil
+			last.guid = nil
+		elseif last.guid and GetTime() - last.time < 0.4
+			and (arg1 == SPELL_FAILED_UNIT_NOT_INFRONT or arg1 == SPELL_FAILED_LINE_OF_SIGHT) then
+			local x, y = GetPlayerPos()
+			multiDotBlocked[last.guid] = { time = GetTime(), facing = GetPlayerFacingRad(), x = x, y = y }
+			last.guid = nil
+		end
+		return
+	end
+	-- 抵抗或未命中时撤销记录，下一次按键可以重补
+	if event == "SPELL_MISS_SELF" then
+		local spellName = MultiDotSpellName(arg3)
+		if arg2 and multiDotMine[arg2] and spellName then
+			multiDotMine[arg2][spellName] = nil
+		end
+		return
+	end
+	local now = GetTime()
+	if arg1 then
+		multiDotSeen[arg1] = now
+	end
+	if event ~= "UNIT_CASTEVENT" or not arg2 or arg2 == "" then
+		return
+	end
+	multiDotSeen[arg2] = now
+	if arg3 ~= "CAST" or type(GetUnitGuid) ~= "function" or arg1 ~= GetUnitGuid("player") then
+		return
+	end
+	local spellName = MultiDotSpellName(arg4)
+	if spellName == "虫群" or spellName == "月火术" then
+		multiDotMine[arg2] = multiDotMine[arg2] or {}
+		multiDotMine[arg2][spellName] = now
+	end
+end)
+
+-- 木桩始终参与补DoT，方便测试；没被打过的木桩不在战斗中，也照补
+local MULTIDOT_DUMMY = {
+	["团队副本训练假人"] = true,
+	["训练假人"] = true,
+	["学徒训练假人"] = true,
+	["活动假人"] = true,
+}
+
+local function GetMultiDotNames()
+	local text = AC.Options.bird.combat.multiDotNames or ""
+	if text ~= multiDotNameText then
+		multiDotNameText = text
+		multiDotNameSet = {}
+		for name in string.gfind(string.gsub(text, "，", ","), "[^,%s]+") do
+			multiDotNameSet[name] = true
+		end
+	end
+	return multiDotNameSet
+end
+
+local function HasMyDot(spellName, guid)
+	if Cursive and Cursive.curses and Cursive.curses:HasCurse(spellName, guid) then
+		return true
+	end
+	local mine = multiDotMine[guid]
+	return mine and mine[spellName] and GetTime() - mine[spellName] < MULTIDOT_DURATION or false
+end
+
+local function MultiDotReachable(guid)
+	if type(IsSpellInRange) == "function" then
+		local ok, inRange = pcall(IsSpellInRange, "月火术", guid)
+		if ok and inRange == 0 then
+			return false
+		end
+	end
+	if AC.Event.UnitXP_SP3 then
+		if not UnitXP("inSight", "player", guid) then
+			return false
+		end
+		-- 法术要求目标在面前，身后的怪会施放失败
+		if UnitXP("behind", guid, "player") then
+			return false
+		end
+		local distance = UnitXP("distanceBetween", "player", guid)
+		if distance and distance > 36 then
+			return false
+		end
+	end
+	return true
+end
+
+-- 读条中或公共冷却中施放会被Nampower排进队列，随后被循环的下一个法术顶掉
+local function CanCastDotNow()
+	if type(GetCastInfo) == "function" then
+		local cast = GetCastInfo()
+		if cast and (cast.castRemainingMs or 0) > 0 then
+			return false
+		end
+	elseif AC.Event.playerCasting then
+		return false
+	end
+	return AC.Lib.GetSpellCooldown("月火术") <= 0
+end
+
+-- 遍历能拿到GUID的周围单位：事件记录、Cursive、队友目标、鼠标指向、当前目标
+local function ForEachKnownGuid(fn)
+	local visited = {}
+	local function visit(guid)
+		if guid and guid ~= "" and not visited[guid] then
+			visited[guid] = true
+			fn(guid)
+		end
+	end
+	local now = GetTime()
+	for guid, t in pairs(multiDotSeen) do
+		if now - t > 30 then
+			multiDotSeen[guid] = nil
+		else
+			visit(guid)
+		end
+	end
+	if Cursive and Cursive.core and Cursive.core.guids then
+		for guid in pairs(Cursive.core.guids) do
+			visit(guid)
+		end
+	end
+	local prefix, count = "party", GetNumPartyMembers()
+	if GetNumRaidMembers() > 0 then
+		prefix, count = "raid", GetNumRaidMembers()
+	end
+	for i = 1, count do
+		local _, guid = UnitExists(prefix .. i .. "target")
+		visit(guid)
+	end
+	local _, mouseGuid = UnitExists("mouseover")
+	visit(mouseGuid)
+	local _, targetGuid = UnitExists("target")
+	visit(targetGuid)
+end
+
+-- 返回 true 表示本次按键已对非目标小怪施法
+function Bird:TryMultiDot()
+	if not AC.Options.bird.combat.multiDot or type(SetAutoloot) ~= "function" then
+		return false
+	end
+	if not UnitAffectingCombat("player") then
+		return false
+	end
+	if UnitManaMax("player") > 0 and UnitMana("player") / UnitManaMax("player") < 0.2 then
+		return false
+	end
+	if not CanCastDotNow() then
+		return false
+	end
+
+	local names = GetMultiDotNames()
+	local _, targetGuid = UnitExists("target")
+	local candidates = {}
+	local function consider(guid)
+		local name = UnitName(guid)
+		if name and MULTIDOT_STOP_TRIGGER[name] and not UnitIsDead(guid) then
+			multiDotAppeared[name] = true
+		end
+		local dummy = name and MULTIDOT_DUMMY[name]
+		if guid == targetGuid or not name or not (names[name] or dummy) or UnitIsDead(guid) or UnitIsPlayer(guid) then
+			return
+		end
+		if not UnitCanAttack("player", guid) or not (dummy or UnitAffectingCombat(guid)) then
+			return
+		end
+		local maxHp = UnitHealthMax(guid) or 0
+		local hp = UnitHealth(guid) or 0
+		if maxHp <= 0 or hp / maxHp * 100 < MULTIDOT_MIN_HP_PCT then
+			return
+		end
+		if AC.Lib.ShouldAvoidDots(guid) or IsMultiDotBlocked(guid) or not MultiDotReachable(guid) then
+			return
+		end
+		table.insert(candidates, { guid = guid, hp = hp, name = name })
+	end
+
+	ForEachKnownGuid(consider)
+
+	-- 触发怪可能在候选之后才被看到，统一在收集完后过滤
+	for i = table.getn(candidates), 1, -1 do
+		local stopAfter = MULTIDOT_STOP_AFTER[candidates[i].name]
+		if stopAfter and multiDotAppeared[stopAfter] then
+			table.remove(candidates, i)
+		end
+	end
+
+	if table.getn(candidates) == 0 then
+		return false
+	end
+	-- 血多的怪通常最后才被集火，DoT能跳满
+	table.sort(candidates, function(a, b) return a.hp > b.hp end)
+
+	-- 自然之赐不叠加，月火不消耗它、只有读条法术消耗：身上有它时月火再爆一次就白爆了
+	local holdMoonfire = AC.Lib.Buff("自然之赐") and not AC.Lib.IsPlayerMoving()
+	local spells = { "虫群", "月火术" }
+	for s = 1, table.getn(spells) do
+		if spells[s] == "月火术" and holdMoonfire then
+			break
+		end
+		for i = 1, table.getn(candidates) do
+			if self:TryDotGuid(candidates[i].guid, spells[s], "非目标小怪") then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- 对指定GUID补一个DoT；已有、免疫或刚尝试过则跳过
+function Bird:TryDotGuid(guid, spellName, reason)
+	local now = GetTime()
+	local key = guid .. spellName
+	local immune
+	if spellName == "虫群" then
+		immune = AC.Lib.IsNatureImmune(guid)
+	else
+		immune = AC.Lib.IsArcaneImmune(guid)
+	end
+	if immune or HasMyDot(spellName, guid)
+		or (multiDotTried[key] and now - multiDotTried[key] <= MULTIDOT_RETRY) then
+		return false
+	end
+	multiDotTried[key] = now
+	multiDotLastCast.guid = guid
+	multiDotLastCast.key = key
+	multiDotLastCast.time = now
+	self:EquipIdolForSpell(spellName)
+	CastSpellByName(spellName, guid)
+	self:DebugPrint("%s补%s：%s", reason, spellName, UnitName(guid) or guid)
+	return true
+end
+
+-- 桑夫·塔斯达尔：看到虚无行者就补DoT；打不到村长时依次选大号、小号小怪；暗影怪永不选中
+local SANV_BOSS = "桑夫·塔斯达尔"
+local SANV_VOID = "德莱尼虚无行者"
+local SANV_SHADOW = "失落暗影的德莱尼人"
+local SANV_BIG = { ["德莱尼朝圣者"] = true, ["德莱尼裂隙追踪者"] = true }
+local SANV_SMALL = { ["失落裂隙的德莱尼人"] = true }
+
+-- 能作为目标打：存在、可见、可攻击、射程和视线内（朝向可以转身，不检查）
+local function SanvCanHit(guid)
+	if not UnitExists(guid) or UnitIsDead(guid) or not UnitCanAttack("player", guid) then
+		return false
+	end
+	if UnitIsVisible and not UnitIsVisible(guid) then
+		return false
+	end
+	if type(IsSpellInRange) == "function" then
+		local ok, inRange = pcall(IsSpellInRange, "月火术", guid)
+		if ok and inRange == 0 then
+			return false
+		end
+	end
+	if AC.Event.UnitXP_SP3 then
+		if not UnitXP("inSight", "player", guid) then
+			return false
+		end
+		local distance = UnitXP("distanceBetween", "player", guid)
+		if distance and distance > 36 then
+			return false
+		end
+	end
+	return true
+end
+
+-- 返回 true 表示本次按键已处理完（补了DoT或清掉了目标）
+function Bird:SanvControl()
+	if not UnitAffectingCombat("player") or type(SetAutoloot) ~= "function" then
+		return false
+	end
+	local _, targetGuid = UnitExists("target")
+	local targetName = UnitName("target")
+	local active = targetName == SANV_BOSS or targetName == SANV_VOID or targetName == SANV_SHADOW
+		or SANV_BIG[targetName] or SANV_SMALL[targetName]
+	local boss
+	local voids, bigs, smalls = {}, {}, {}
+	ForEachKnownGuid(function(guid)
+		local name = UnitName(guid)
+		if name == SANV_BOSS then
+			if not UnitIsDead(guid) then
+				active = true
+				if SanvCanHit(guid) then
+					boss = guid
+				end
+			end
+		elseif name == SANV_VOID then
+			if SanvCanHit(guid) and not IsMultiDotBlocked(guid) and MultiDotReachable(guid) then
+				table.insert(voids, guid)
+			end
+		elseif SANV_BIG[name] or SANV_SMALL[name] then
+			if SanvCanHit(guid) then
+				local list = SANV_BIG[name] and bigs or smalls
+				table.insert(list, { guid = guid, hp = UnitHealth(guid) or 0 })
+			end
+		end
+	end)
+	if not active then
+		return false
+	end
+
+	if CanCastDotNow() then
+		local spells = { "月火术", "虫群" }
+		for i = 1, table.getn(voids) do
+			for s = 1, table.getn(spells) do
+				if self:TryDotGuid(voids[i], spells[s], "虚无行者") then
+					return true
+				end
+			end
+		end
+	end
+
+	local want
+	if boss then
+		want = boss
+	else
+		local lists = { bigs, smalls }
+		for l = 1, table.getn(lists) do
+			local list = lists[l]
+			for i = 1, table.getn(list) do
+				if list[i].guid == targetGuid then
+					want = targetGuid
+				end
+			end
+			if not want and table.getn(list) > 0 then
+				if list == bigs then
+					table.sort(list, function(a, b) return a.hp > b.hp end)
+				else
+					table.sort(list, function(a, b) return a.hp < b.hp end)
+				end
+				want = list[1].guid
+			end
+			if want then
+				break
+			end
+		end
+	end
+
+	if want then
+		if want ~= targetGuid then
+			TargetUnit(want)
+			self:DebugPrint("村长战斗：切换目标到%s", UnitName(want) or want)
+		end
+		return false
+	end
+	if targetName == SANV_SHADOW then
+		ClearTarget()
+		self:DebugPrint("村长战斗：暗影怪不打，清除目标")
+		return true
+	end
+	return false
+end
+
 -- 鸟德战斗流程（DruidBird技能释放逻辑 + AutoCat buff判断）
 function Bird:BirdCombatFlow()
+	if AC.Options.bird.combat.sanvControl and self:SanvControl() then
+		return
+	end
+
 	local targetHealth = UnitHealth("target")
 	local targetMaxHealth = UnitHealthMax("target")
 	local targetHealthPercent = 0
@@ -505,8 +975,8 @@ function Bird:BirdCombatFlow()
 	-- 使用AutoCat的DOT状态检查
 	local swarm = AC.Event.GetSwarmDot()
 	local moonfire = AC.Event.GetMoonfireDot()
-	local isTrashTarget = AC.Lib.IsTrashTarget()
-	local trashNoSwarm = AC.Options.bird.combat.trashOnlyMoonfireWrath and isTrashTarget
+	local lowHealthNoSwarm = AC.Options.bird.combat.lowHealthNoSwarm
+		and targetHealth < (AC.Options.bird.combat.lowHealthNoSwarmThreshold or 100000)
 	local avoidDots = AC.Lib.ShouldAvoidDots("target")
 	local ormanosBonusSchool, ormanosBuff = AC.Lib.GetOrmanosDamageBonus()
 	-- 免疫可能在战斗中动态变化，不能使用目标切换时的缓存
@@ -560,8 +1030,7 @@ function Bird:BirdCombatFlow()
 
 	-- 打愤怒前先补虫群（若目标没有虫群）
 	local function TrySwarmBeforeWrath(reason)
-		-- 小怪模式开启时：小怪沿用主循环，但不补虫群
-		if trashNoSwarm then
+		if lowHealthNoSwarm then
 			return false
 		end
 		if targetNatureImmune then
@@ -642,6 +1111,10 @@ function Bird:BirdCombatFlow()
 		end
 	end
 	
+	if self:TryMultiDot() then
+		return
+	end
+
 	-- 两种系别都免疫时不施放伤害法术
 	if targetArcaneImmune and targetNatureImmune then
 		self:DebugPrint("目标同时免疫奥术和自然：停止施放伤害法术")
@@ -657,7 +1130,7 @@ function Bird:BirdCombatFlow()
 			CastSpellByName("月火术")
 			AC.Event.lastMoonfireTime = GetTime()
 			self:DebugPrint("移动中：月火术")
-		elseif not trashNoSwarm and UnitName("target") ~= "绿色亲和" and not AC.Event.GetSwarmDot(9) then
+		elseif not lowHealthNoSwarm and UnitName("target") ~= "绿色亲和" and not AC.Event.GetSwarmDot(9) then
 			self:EquipIdolForSpell("虫群")
 			CastSpellByName("虫群")
 			AC.Event.lastSwarmTime = GetTime()
@@ -960,7 +1433,6 @@ SLASH_AUTOCATBIRD2 = "/AutoBird"
 SlashCmdList["AUTOCATBIRD"] = function(msg)
     AutoBird()
 end
-
 -- 注册手动飓风连招命令
 SLASH_BIRDHURRICANE1 = "/autobirdhurricane"
 SLASH_BIRDHURRICANE2 = "/abhe"
