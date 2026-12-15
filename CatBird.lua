@@ -507,6 +507,7 @@ local MULTIDOT_BLOCK_TIME = 5
 local MULTIDOT_TURN_RAD = 0.3
 local multiDotBlocked = {}
 local multiDotLastCast = { guid = nil, time = 0 }
+local multiDotPlateScan = 0
 
 local minimapArrow, minimapArrowSearched
 local function GetPlayerFacingRad()
@@ -708,6 +709,17 @@ local function ForEachKnownGuid(fn)
 		end
 	end
 	local now = GetTime()
+	-- 没人打过的怪不会触发任何事件，只能从姓名板拿GUID（SuperWoW: GetName(1)）
+	if now - multiDotPlateScan > 0.5 then
+		multiDotPlateScan = now
+		local children = { WorldFrame:GetChildren() }
+		for i = 1, table.getn(children) do
+			local plateGuid = children[i]:GetName(1)
+			if type(plateGuid) == "string" and string.sub(plateGuid, 1, 2) == "0x" then
+				multiDotSeen[plateGuid] = now
+			end
+		end
+	end
 	for guid, t in pairs(multiDotSeen) do
 		if now - t > 30 then
 			multiDotSeen[guid] = nil
@@ -766,7 +778,8 @@ function Bird:TryMultiDot()
 		end
 		local maxHp = UnitHealthMax(guid) or 0
 		local hp = UnitHealth(guid) or 0
-		if maxHp <= 0 or hp / maxHp * 100 < MULTIDOT_MIN_HP_PCT then
+		-- 木桩不会死，常被别人打在斩杀线以下
+		if maxHp <= 0 or (not dummy and hp / maxHp * 100 < MULTIDOT_MIN_HP_PCT) then
 			return
 		end
 		if AC.Lib.ShouldAvoidDots(guid) or IsMultiDotBlocked(guid) or not MultiDotReachable(guid) then
@@ -992,6 +1005,8 @@ function Bird:BirdCombatFlow()
 	local hasLunarEclipse = AC.Lib.Buff("月蚀")
 	
 	local mana = UnitMana("player")
+	-- 自然之赐不叠加，月火不消耗它、只有读条法术消耗：身上有它时月火再爆一次就白爆了
+	local holdMoonfireForGrace = AC.Lib.Buff("自然之赐") and not AC.Lib.IsPlayerMoving()
 	
 	self:DebugPrint("鸟德攻击流程：目标血量%.1f%%，法力%d，奥术免疫：%s，自然免疫：%s，日蚀：%s，月蚀：%s，昼至：%s，夜至：%s，虫群：%s，月火：%s，自然之赐：%s，万物平衡：%s", 
 		targetHealthPercent, mana, tostring(not not targetArcaneImmune), tostring(not not targetNatureImmune), tostring(not not hasSolarEclipse), tostring(not not hasLunarEclipse), tostring(not not hasDayfall), tostring(not not hasNightfall), tostring(not not swarm), tostring(not not moonfire), tostring(not not AC.Lib.Buff("自然之赐")), tostring(not not hasBalance))
@@ -1011,7 +1026,7 @@ function Bird:BirdCombatFlow()
 
 	local function CastWrathOrFallback(reason)
 		if targetNatureImmune then
-			if CanDebuff("月火术") then
+			if CanDebuff("月火术") and not holdMoonfireForGrace then
 				self:EquipIdolForSpell("月火术")
 				CastSpellByName("月火术")
 				AC.Event.lastMoonfireTime = GetTime()
@@ -1052,6 +1067,9 @@ function Bird:BirdCombatFlow()
 
 	-- 打星火术前先补月火（若目标没有月火）
 	local function TryMoonfireBeforeStarfire(reason)
+		if holdMoonfireForGrace then
+			return false
+		end
 		if CanDebuff("月火术") then
 			self:EquipIdolForSpell("月火术")
 			CastSpellByName("月火术")
