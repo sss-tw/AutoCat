@@ -97,10 +97,6 @@ AC.Event.lastPlayerCastStartSpell = "" -- 最近一次施法开始法术名
 AC.Event.lastPlayerCastStartTime = 0 -- 最近一次施法开始时间
 AC.Event.oldEnergy = 0 -- 旧能量值
 AC.Event.restoredEnergyTime = 0.0 -- 回能时间点
-AC.Event.moonfireCheck = {} -- 月火术检查
-AC.Event.moonfireDelayTime = {} -- 月火术延迟时间
-AC.Event.swarmCheck = {} -- 虫群检查
-AC.Event.swarmDelayTime = {} -- 虫群延迟时间
 AC.Event.lastRakeTime = 0 -- 上次扫击时间
 AC.Event.lastRipTime = 0 -- 上次撕扯时间
 AC.Event.lastMoonfireTime = 0 -- 上次月火术时间
@@ -176,8 +172,15 @@ local function MarkBuffFallback(name, f, hidden, source)
 end
 
 local function NoteBuffTick(msg)
+	if string.find(msg, "^你获得了猛虎之怒的效果") then
+		AC.Combat.ConfirmTigerFury()
+		return
+	end
 	for name, f in pairs(AC.Event.buffTickFallback) do
 		if string.find(msg, f.pattern) then
+			if name == "猛虎之怒" then
+				AC.Combat.ConfirmTigerFury(true)
+			end
 			MarkBuffFallback(name, f, nil, "回能消息")
 			return
 		end
@@ -305,6 +308,9 @@ local function NoteAuraCast(spellId, capStatus, durationMs)
 	end
 	local f = ok and name and AC.Event.buffTickFallback[name]
 	if f then
+		if name == "猛虎之怒" then
+			AC.Combat.ConfirmTigerFury()
+		end
 		local capped = math.mod(tonumber(capStatus) or 0, 2) == 1
 		if name == "阿莎曼之怒" and GetTime() ~= lastAuraCastLog then
 			lastAuraCastLog = GetTime()
@@ -319,6 +325,67 @@ local frame = CreateFrame("Frame")
 
 local function RegisterOptionalEvent(eventName)
 	return pcall(frame.RegisterEvent, frame, eventName)
+end
+
+-- 一键宏可能一帧触发多次。同类问题连续出现时只提示一次，安静 3 秒后才重新提示。
+local lastAction, lastActionTime, lastSecondaryTime
+local hintTimes, nextHint = {}, 0
+function AC.Event.ShowHint(key, text)
+	local now = GetTime()
+	local last = hintTimes[key]
+	if last and now - last < 3 then
+		hintTimes[key] = now
+		return
+	end
+	-- 反射换目标是一次性通知，不能被之前的站位提示吞掉。
+	if now < nextHint and key ~= "reflectSwitch" then
+		return
+	end
+	hintTimes[key] = now
+	nextHint = now + 1.5
+	UIErrorsFrame:AddMessage(text, 1.0, 0.1, 0.1, 1.0, UIERRORS_HOLD_TIME)
+end
+
+function AC.Event.NoteAction(action)
+	lastAction, lastActionTime = action, GetTime()
+	if action == "dot" or action == "heal" then
+		lastSecondaryTime = lastActionTime
+	end
+end
+
+-- 只转发需要玩家操作的错误，不接管原版 UIErrorsFrame。
+local function ShowActionError(msg)
+	local now = GetTime()
+	if not msg or not lastActionTime or now - lastActionTime > 0.6 then
+		return
+	end
+	if msg == ERR_OUT_OF_MANA or msg == "法力值不足" then
+		AC.Event.ShowHint("mana", "法力不足，请回蓝")
+	elseif msg == SPELL_FAILED_MOVING or msg == "不能在移动中实施该动作" then
+		AC.Event.ShowHint("moving", "请停下移动再施法")
+	elseif msg == SPELL_FAILED_NOT_MOUNTED then
+		AC.Event.ShowHint("mounted", "请先下坐骑")
+	elseif msg == SPELL_FAILED_NOT_STANDING then
+		AC.Event.ShowHint("standing", "请先站起来")
+	elseif lastSecondaryTime and now - lastSecondaryTime < 0.4 then
+		-- 连按时上一发非目标 DoT 或自动治疗的错误可能延迟到下一次按键才到。
+		return
+	elseif msg == SPELL_FAILED_BAD_TARGETS or msg == ERR_INVALID_ATTACK_TARGET or msg == "无效的目标"
+		or msg == SPELL_FAILED_TARGET_FRIENDLY or msg == SPELL_FAILED_TARGETS_DEAD
+		or msg == ERR_GENERIC_NO_TARGET or msg == ERR_NO_ATTACK_TARGET then
+		AC.Event.ShowHint("target", "目标不可攻击，请切换敌对目标")
+	elseif msg == SPELL_FAILED_UNIT_NOT_INFRONT or msg == ERR_BADATTACKFACING or msg == "你必须面对目标" then
+		AC.Event.ShowHint("facing", "请转身面对目标")
+	elseif lastAction == "cat" and (msg == SPELL_FAILED_NOT_BEHIND or msg == "你必须位于目标背后") then
+		AC.Event.ShowHint("behind", "请绕到目标背后")
+	elseif msg == SPELL_FAILED_LINE_OF_SIGHT or msg == "视线被阻挡" or msg == "目标不在视野中" then
+		AC.Event.ShowHint("sight", "视线受阻，请调整站位")
+	elseif msg == SPELL_FAILED_OUT_OF_RANGE or msg == ERR_OUT_OF_RANGE or msg == ERR_BADATTACKPOS
+		or msg == ERR_SPELL_OUT_OF_RANGE or msg == "超出射程" then
+		AC.Event.ShowHint("range", "距离太远，请靠近目标")
+	elseif msg == SPELL_FAILED_TOO_CLOSE then
+		AC.Event.ShowHint("close", "距离太近，请拉开距离")
+	end
 end
 
 -- 自然回能每2秒一跳：平时+20，狂暴下+40，同一帧可能叠上几点其他回能。
@@ -358,8 +425,8 @@ local function GetUnitGuid(unit)
 	return nil
 end
 
--- 自己的撕扯/扫击（Nampower）：只认自己的施放、未命中和跳伤害。
--- 目标身上的同名光环不分施放者，别的猫德的撕扯会让光环检测一直以为"还在"。
+-- 自己的撕扯/扫击/月火术/虫群（Nampower）：只认自己的施放、未命中和跳伤害。
+-- 目标身上的同名光环不分施放者，别的德鲁伊的DoT会让光环检测一直以为"还在"。
 local RIP_ID = 9896
 local RAKE_ID = 9904
 local BITE_ID = 31018
@@ -369,8 +436,55 @@ local BLEED_TICK_SLACK = 0.5
 -- 杀戮（撕咬刷新流血）不发任何事件，只能靠撕咬后马上返还的1个连击点判断
 local CARNAGE_WINDOW = 0.5
 
-AC.Event.myBleeds = { [RIP_ID] = {}, [RAKE_ID] = {} }
-AC.Event.pendingBleeds = { [RIP_ID] = {}, [RAKE_ID] = {} }
+-- 鸟德DoT各等级技能ID不同，按技能名记录；持续时间和跳伤害间隔优先读技能数据
+local BIRD_DOT_NAMES = { ["月火术"] = true, ["虫群"] = true }
+local BIRD_DOT_DURATION = 18
+local BIRD_DOT_AMPLITUDE = 3
+local birdDotInfo = {}
+
+local function BirdDotInfo(spellId)
+    if not spellId then
+        return nil
+    end
+    local info = birdDotInfo[spellId]
+    if info == nil then
+        info = false
+        if type(GetSpellRecField) == "function" then
+            local ok, name = pcall(GetSpellRecField, spellId, "name")
+            if ok and BIRD_DOT_NAMES[name] then
+                local amplitude = 0
+                local ampOk, amps = pcall(GetSpellRecField, spellId, "effectAmplitude")
+                if ampOk and type(amps) == "table" then
+                    for i = 1, 3 do
+                        local a = tonumber(amps[i]) or 0
+                        if a > amplitude then
+                            amplitude = a
+                        end
+                    end
+                end
+                local duration = 0
+                if type(GetSpellDuration) == "function" then
+                    local durOk, ms = pcall(GetSpellDuration, spellId)
+                    duration = durOk and tonumber(ms) or 0
+                end
+                info = {
+                    key = name,
+                    amplitude = amplitude > 0 and amplitude / 1000 or BIRD_DOT_AMPLITUDE,
+                    duration = duration > 0 and duration / 1000 or BIRD_DOT_DURATION,
+                }
+            end
+        end
+        birdDotInfo[spellId] = info
+    end
+    return info or nil
+end
+
+local function NewDotTables()
+    return { [RIP_ID] = {}, [RAKE_ID] = {}, ["月火术"] = {}, ["虫群"] = {} }
+end
+
+AC.Event.myBleeds = NewDotTables()
+AC.Event.pendingBleeds = NewDotTables()
 AC.Event.comboPoints = 0
 AC.Event.comboSpent = 0
 AC.Event.comboSpentTime = 0
@@ -395,41 +509,53 @@ local function BleedDuration(spellId)
     return duration
 end
 
-local function PromotePendingBleed(spellId, guid)
-    local p = AC.Event.pendingBleeds[spellId][guid]
+local function PromotePendingBleed(key, guid)
+    local p = AC.Event.pendingBleeds[key][guid]
     if p and GetTime() - p.time > AC.Event.bleenCheckDelay then
-        AC.Event.myBleeds[spellId][guid] = { start = p.time, duration = p.duration, lastTick = p.time }
-        AC.Event.pendingBleeds[spellId][guid] = nil
+        AC.Event.myBleeds[key][guid] = { start = p.time, duration = p.duration, amplitude = p.amplitude, lastTick = p.time }
+        AC.Event.pendingBleeds[key][guid] = nil
         return nil
     end
     return p
 end
 
-local function IsMyBleedUp(spellId, guid, now)
-    local r = AC.Event.myBleeds[spellId][guid]
+local function IsMyBleedUp(key, guid, now, minRemaining)
+    local r = AC.Event.myBleeds[key][guid]
     if not r then
         return false
     end
-    if now - math.max(r.lastTick, r.start) > BLEED_AMPLITUDE[spellId] + BLEED_TICK_SLACK then
+    if now - math.max(r.lastTick, r.start) > r.amplitude + BLEED_TICK_SLACK then
         return false
     end
-    return now < r.start + r.duration - AC.Event.dotDurationDelay
+    return now < r.start + r.duration - AC.Event.dotDurationDelay - (minRemaining or 0)
 end
 
-function AC.Event.HasMyBleed(spellId, guid)
-    if PromotePendingBleed(spellId, guid) then
+function AC.Event.HasMyBleed(key, guid, minRemaining)
+    if PromotePendingBleed(key, guid) then
         return true
     end
-    return IsMyBleedUp(spellId, guid, GetTime())
+    return IsMyBleedUp(key, guid, GetTime(), minRemaining)
 end
 
-local function NoteBleedCast(spellId, guid)
-    AC.Event.pendingBleeds[spellId][guid] = { time = GetTime(), duration = BleedDuration(spellId) }
+-- 鸟德用：spellName 为"月火术"或"虫群"，minRemaining 为剩余不足多少秒时视为没有
+function AC.Event.HasMyDot(spellName, guid, minRemaining)
+    if not guid or not AC.Event.myBleeds[spellName] then
+        return false
+    end
+    return AC.Event.HasMyBleed(spellName, guid, minRemaining)
 end
 
-local function NoteBleedTick(spellId, guid)
-    PromotePendingBleed(spellId, guid)
-    local r = AC.Event.myBleeds[spellId][guid]
+local function NoteBleedCast(key, guid, duration, amplitude)
+    AC.Event.pendingBleeds[key][guid] = {
+        time = GetTime(),
+        duration = duration or BleedDuration(key),
+        amplitude = amplitude or BLEED_AMPLITUDE[key],
+    }
+end
+
+local function NoteBleedTick(key, guid)
+    PromotePendingBleed(key, guid)
+    local r = AC.Event.myBleeds[key][guid]
     if not r then
         return
     end
@@ -437,17 +563,17 @@ local function NoteBleedTick(spellId, guid)
     -- 最后一跳和到期同时发生；过了预计到期还在跳，说明撕咬刷新没认出来，从那次撕咬重新算
     if now > r.start + r.duration + BLEED_TICK_SLACK then
         local b = AC.Event.lastBite
-        if b.guid == guid and b.time > r.start and b.time + r.duration > now then
+        if BLEED_AMPLITUDE[key] and b.guid == guid and b.time > r.start and b.time + r.duration > now then
             r.start = b.time
         else
-            r.start = now - BLEED_AMPLITUDE[spellId]
+            r.start = now - r.amplitude
         end
     end
     r.lastTick = now
 end
 
 local function RefreshMyBleeds(guid, t)
-    for spellId in pairs(AC.Event.myBleeds) do
+    for spellId in pairs(BLEED_AMPLITUDE) do
         PromotePendingBleed(spellId, guid)
         local r = AC.Event.myBleeds[spellId][guid]
         if r and IsMyBleedUp(spellId, guid, t) then
@@ -471,8 +597,8 @@ local function NoteComboPoints()
 end
 
 local function ClearMyBleeds()
-    AC.Event.myBleeds = { [RIP_ID] = {}, [RAKE_ID] = {} }
-    AC.Event.pendingBleeds = { [RIP_ID] = {}, [RAKE_ID] = {} }
+    AC.Event.myBleeds = NewDotTables()
+    AC.Event.pendingBleeds = NewDotTables()
     AC.Event.lastBite = { time = 0, guid = nil }
 end
 
@@ -563,8 +689,9 @@ function AC.EventHandlers.OnEvent()
             AC.Combat.ClearT35BurstFlags()
         end
 
-    -- 背面判断
+    -- 施法错误与背面判断
     elseif event == "UI_ERROR_MESSAGE" then
+        ShowActionError(arg1)
         if arg1 == (ERR_OUT_OF_ENERGY or "能量不足") then
             NoteClearcastBlocked()
         end
@@ -572,6 +699,9 @@ function AC.EventHandlers.OnEvent()
             AC.Event.errorBehindTimer = GetTime()
             AC.Event.errorBehind = false
             -- DEFAULT_CHAT_FRAME:AddMessage("|cFFff647e提示：|r|cFFfca4bc1秒内打正面。|r")
+        end
+        if AC.Healer and AC.Healer.OnUIError then
+            AC.Healer.OnUIError(arg1)
         end
 
     -- 进入战斗
@@ -586,6 +716,8 @@ function AC.EventHandlers.OnEvent()
 
     -- 离开战斗
     elseif event == "PLAYER_REGEN_ENABLED" then
+        lastActionTime, lastSecondaryTime = nil, nil
+        hintTimes, nextHint = {}, 0
         -- 熊德离开战斗处理
         if AC.Bear then
             AC.Bear:OnLeaveCombat()
@@ -658,6 +790,9 @@ function AC.EventHandlers.OnEvent()
         end
         
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+        if arg1 == "player" and arg2 == "猛虎之怒" then
+            AC.Combat.ConfirmTigerFury()
+        end
         -- 治疗模块法术成功处理
         if AC.Healer and AC.Healer.OnSpellcastSucceeded then
             AC.Healer.OnSpellcastSucceeded(arg1, arg2, arg3, arg4, arg5)
@@ -710,6 +845,10 @@ function AC.EventHandlers.OnEvent()
 
             local playerGUID = GetUnitGuid("player")
             if arg1 == playerGUID then
+                -- 猛虎之怒各等级：不依赖 Buff 栏可见性或 GetSpellRecField。
+                if playerGUID and (arg4 == 5217 or arg4 == 6793 or arg4 == 9845 or arg4 == 9846) then
+                    AC.Combat.ConfirmTigerFury()
+                end
                 NotePlayerCast(arg4)
             end
             if arg1 == playerGUID and AC.Bear and AC.Bear.OnPlayerSpellCast then
@@ -748,6 +887,9 @@ function AC.EventHandlers.OnEvent()
                 end
             elseif arg1 == playerGUID and arg2 and arg4 == BITE_ID then
                 AC.Event.lastBite = { time = GetTime(), guid = arg2 }
+            elseif arg1 == playerGUID and arg2 and BirdDotInfo(arg4) then
+                local info = BirdDotInfo(arg4)
+                NoteBleedCast(info.key, arg2, info.duration, info.amplitude)
             -- 会重置普攻的技能（针对职业：战士）
             -- 英勇打击或顺劈斩
             elseif arg4 == 25286 or arg4 == 20569 then
@@ -775,12 +917,16 @@ function AC.EventHandlers.OnEvent()
             AC.Event.pendingBleeds[arg3][arg2] = nil
         elseif arg3 == BITE_ID then
             AC.Event.lastBite.guid = nil
+        elseif arg2 and BirdDotInfo(arg3) then
+            AC.Event.pendingBleeds[BirdDotInfo(arg3).key][arg2] = nil
         end
 
-    -- 自己的撕扯/扫击每跳伤害（扫击的直接伤害也算），确认流血还在
+    -- 自己的DoT每跳伤害（扫击、月火术的直接伤害也算），确认DoT还在
     elseif event == "SPELL_DAMAGE_EVENT_SELF" then
         if arg1 and (arg3 == RAKE_ID or arg3 == RIP_ID) then
             NoteBleedTick(arg3, arg1)
+        elseif arg1 and BirdDotInfo(arg3) then
+            NoteBleedTick(BirdDotInfo(arg3).key, arg1)
         end
 
     elseif event == "PLAYER_COMBO_POINTS" then
@@ -973,44 +1119,6 @@ function AC.Event.GetSpellIndex(name, rank)
     return nil
 end
 
--- 检查单位是否有特定光环
--- name: 光环名称
--- unit: 单位ID，默认为"player"
--- 返回: 有光环返回true，否则返回false
-function AC.Event.UnitHasAura(unit, name)
-    unit = unit or "player"
-    
-    local i = 1
-    while UnitBuff(unit, i) do
-        local buffTexture = UnitBuff(unit, i)
-        CatPlusTooltip:ClearLines()
-        CatPlusTooltip:SetUnitBuff(unit, i)
-        local buffName = CatPlusTooltipTextLeft1:GetText()
-        
-        if buffName == name then
-            return true
-        end
-        
-        i = i + 1
-    end
-    
-    i = 1
-    while UnitDebuff(unit, i) do
-        local debuffTexture = UnitDebuff(unit, i)
-        CatPlusTooltip:ClearLines()
-        CatPlusTooltip:SetUnitDebuff(unit, i)
-        local debuffName = CatPlusTooltipTextLeft1:GetText()
-        
-        if debuffName == name then
-            return true
-        end
-        
-        i = i + 1
-    end
-    
-    return false
-end
-
 -- 记录扫击施放时间（供外部调用）
 function AC.Event.RecordRakeCast()
     AC.Event.lastRakeTime = GetTime()
@@ -1029,133 +1137,41 @@ function AC.Event.UnregisterAllEvents()
     end
 end
 
--- 获取当前目标是否有月火术效果（鸟德用）
--- 注：优先使用Cursive插件，其次SuperWow支持更加准确
+-- 获取当前目标是否有自己的月火术（鸟德用）
+-- 装了Nampower只认自己的施放和跳伤害；没装时退回目标光环检测
 function AC.Event.GetMoonfireDot()
-    -- 优先检测是否有Cursive插件（需要Nampower支持获取GUID）
-    if Cursive and Cursive.curses and AC.Event.nampowerEnabled then
-        local a, guid = UnitExists("target")
-        if guid then
-            return Cursive.curses:HasCurse("月火术", guid)
-        end
+    if AC.Event.nampowerEnabled then
+        return AC.Event.HasMyDot("月火术", GetUnitGuid("target"))
     end
 
-    -- 未安装Nampower时使用原生光环检测降级。
-    if not AC.Event.nampowerEnabled then
-        local hasMoonfireBuff = AC.Lib.Buff("月火术", "target")
-        -- 如果没有月火术buff且上次月火术超过18秒，返回false强制补月火术
-        if not hasMoonfireBuff and AC.Event.lastMoonfireTime and (GetTime() - AC.Event.lastMoonfireTime) > 18 then
-            return false
-        end
-        return hasMoonfireBuff
-    end
-
-    -- 获取目标GUID，并确保其存在
-    local a, guid = UnitExists("target")
-    if not guid then
+    local hasMoonfireBuff = AC.Lib.Buff("月火术", "target")
+    -- 如果没有月火术buff且上次月火术超过18秒，返回false强制补月火术
+    if not hasMoonfireBuff and AC.Event.lastMoonfireTime and (GetTime() - AC.Event.lastMoonfireTime) > 18 then
         return false
     end
-
-    -- 0.3秒监测期里
-    if AC.Event.moonfireDelayTime[guid] then
-        local timer = GetTime() - AC.Event.moonfireDelayTime[guid]
-        if timer <= AC.Event.bleenCheckDelay then
-            -- 还在等待认证期
-            return AC.Event.GetMoonfireDotCheck(guid)
-        else
-            -- 已经过了认证期
-            AC.Event.moonfireCheck[guid] = AC.Event.moonfireDelayTime[guid]
-        end
-    end
-
-    local hasMoonfire = AC.Event.GetMoonfireDotCheck(guid)
-    
-    -- 兜底逻辑：如果SuperWow检测不到月火术且上次月火术超过18秒，强制返回false
-    if not hasMoonfire and AC.Event.lastMoonfireTime and (GetTime() - AC.Event.lastMoonfireTime) > 18 then
-        return false
-    end
-    
-    return hasMoonfire
+    return hasMoonfireBuff
 end
 
-function AC.Event.GetMoonfireDotCheck(guid)
-    if AC.Event.moonfireCheck and AC.Event.moonfireCheck[guid] then
-        local timer = GetTime() - AC.Event.moonfireCheck[guid]
-        if timer < (18 - AC.Event.dotDurationDelay) then -- 月火术持续18秒
-            return true
-        end
-    end
-
-    return false
-end
-
--- 获取当前目标是否有虫群效果（鸟德用）
+-- 获取当前目标是否有自己的虫群（鸟德用）
 -- minRemaining: 可选，剩余时间不足该秒数时视为没有虫群
--- 注：优先使用Cursive插件，其次SuperWow支持更加准确
 function AC.Event.GetSwarmDot(minRemaining)
     minRemaining = minRemaining or 0
 
-    -- 优先检测是否有Cursive插件（需要Nampower支持获取GUID）
-    if Cursive and Cursive.curses and AC.Event.nampowerEnabled then
-        local a, guid = UnitExists("target")
-        if guid then
-            return Cursive.curses:HasCurse("虫群", guid, minRemaining)
-        end
+    if AC.Event.nampowerEnabled then
+        return AC.Event.HasMyDot("虫群", GetUnitGuid("target"), minRemaining)
     end
 
-    -- 未安装Nampower时使用原生光环检测降级。
-    if not AC.Event.nampowerEnabled then
-        local hasSwarmBuff = AC.Lib.Buff("虫群", "target")
-        -- 如果没有虫群buff且上次虫群超过18秒，返回false强制补虫群
-        if not hasSwarmBuff and AC.Event.lastSwarmTime and (GetTime() - AC.Event.lastSwarmTime) > 18 then
-            return false
-        end
-        -- 原生光环拿不到剩余时间，只能按自己上次施放时间估算
-        if hasSwarmBuff and minRemaining > 0 and AC.Event.lastSwarmTime and
-            (18 - (GetTime() - AC.Event.lastSwarmTime)) < minRemaining then
-            return false
-        end
-        return hasSwarmBuff
-    end
-
-    -- 获取目标GUID，并确保其存在
-    local a, guid = UnitExists("target")
-    if not guid then
+    local hasSwarmBuff = AC.Lib.Buff("虫群", "target")
+    -- 如果没有虫群buff且上次虫群超过18秒，返回false强制补虫群
+    if not hasSwarmBuff and AC.Event.lastSwarmTime and (GetTime() - AC.Event.lastSwarmTime) > 18 then
         return false
     end
-
-    -- 0.3秒监测期里
-    if AC.Event.swarmDelayTime[guid] then
-        local timer = GetTime() - AC.Event.swarmDelayTime[guid]
-        if timer <= AC.Event.bleenCheckDelay then
-            -- 还在等待认证期
-            return AC.Event.GetSwarmDotCheck(guid, minRemaining)
-        else
-            -- 已经过了认证期
-            AC.Event.swarmCheck[guid] = AC.Event.swarmDelayTime[guid]
-        end
-    end
-
-    local hasSwarm = AC.Event.GetSwarmDotCheck(guid, minRemaining)
-    
-    -- 兜底逻辑：如果SuperWow检测不到虫群且上次虫群超过18秒，强制返回false
-    if not hasSwarm and AC.Event.lastSwarmTime and (GetTime() - AC.Event.lastSwarmTime) > 18 then
+    -- 原生光环拿不到剩余时间，只能按自己上次施放时间估算
+    if hasSwarmBuff and minRemaining > 0 and AC.Event.lastSwarmTime and
+        (18 - (GetTime() - AC.Event.lastSwarmTime)) < minRemaining then
         return false
     end
-    
-    return hasSwarm
-end
-
-function AC.Event.GetSwarmDotCheck(guid, minRemaining)
-    minRemaining = minRemaining or 0
-    if AC.Event.swarmCheck and AC.Event.swarmCheck[guid] then
-        local timer = GetTime() - AC.Event.swarmCheck[guid]
-        if timer < (18 - AC.Event.dotDurationDelay - minRemaining) then -- 虫群持续18秒
-            return true
-        end
-    end
-
-    return false
+    return hasSwarmBuff
 end
 
 -- 设置事件处理函数

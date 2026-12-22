@@ -15,6 +15,84 @@ local rows = {}
 local categories = {}
 local currentCategory = 1
 local frame
+local helpFrame
+
+local HELP_LINES = {
+	"|cffFFD700一键宏|r  （做成宏放到动作条上，战斗中连按）",
+	"|cff00FF00/autocat|r    猫德输出，按「猫德」页的战斗模式执行",
+	"|cff00FF00/autocat 1|r～|cff00FF00/autocat 5|r    临时指定模式：1 自动选择  2 仅背刺流  3 仅双流血  4 流血撕碎（背面只用撕碎填充）  5 双流血但不变身回能",
+	"|cff00FF00/autobird|r    鸟德输出：日月蚀循环、非目标小怪补DoT、村长选目标、智能斩杀都在这一个宏里",
+	"|cff00FF00/autobear|r    熊德坦克，不在熊形态时会先变熊",
+	"|cff00FF00/healrej|r    团队治疗；|cff00FF00/healrej rank 1-9|r 设置愈合等级，|cff00FF00/healrej rank|r 查看当前等级",
+	"",
+	"|cffFFD700飓风|r",
+	"|cff00FF00/abhe|r  或  |cff00FF00/autobirdhurricane|r",
+	"    依次：有限无敌药水 → 上、下饰品 → 以鼠标位置为圆心放最高等级飓风。",
+	"    先把鼠标移到怪群中间再按。飓风冷却中或正在施法时什么都不做，药水和饰品也不会浪费。",
+	"    药水和饰品用不用，在「鸟德」页的AOE设置里勾选。",
+	"",
+	"|cffFFD700投掷物品|r",
+	"|cff00FF00/athrow 物品名|r  或  |cff00FF00/autothrow 物品名|r    例：|cff00FF00/athrow 致密炸药|r",
+	"    在鼠标位置使用投掷类物品（炸弹、手雷等），也可以按住Shift点物品把链接放进宏里。",
+	"    猫、熊形态下会先取消变形，回到人形后自动投出；背包里没有或冷却中会在聊天框提示。",
+	"",
+	"|cffFFD700辅助命令|r",
+	"|cff00FF00/autocat config|r    打开本设置画面（也可以点小地图按钮）",
+	"|cff00FF00/autocat reshift|r    猫德立即变身回能，并重置猛虎之怒计时",
+	"|cff00FF00/autocat debug on|r / |cff00FF00off|r    调试信息开关，打开后聊天框会显示每次按键的判断原因",
+	"|cff00FF00/autocat enable|r    插件被禁用或界面不见了时强制恢复",
+	"|cff00FF00/be|r  |cff00FF00/be time|r  |cff00FF00/be full|r    查看日月蚀、昼至夜至等状态和剩余时间",
+	"",
+	"|cffFFD700依赖|r",
+	"    |cffFFFFFFNampower|r：读条信息、施法队列；智能斩杀用它记录实际读条时间。",
+	"    |cffFFFFFFSuperWoW|r：非目标小怪补DoT、村长自动选目标需要（按GUID施法，不切换目标）。",
+	"    |cffFFFFFFUnitXP_SP3|r：背后判断、距离、视线，补DoT时用来跳过背后和视线外的怪。",
+	"    敌方姓名板（默认V键）打开后，没人打过的怪也能被补DoT发现。",
+}
+
+local MULTIDOT_NOTES = {
+	["疫病石像鬼"] = "纳克萨玛斯",
+	["缝合喷吐者"] = "纳克萨玛斯",
+	["缝补傀儡"] = "纳克萨玛斯",
+	["地穴卫士"] = "纳克萨玛斯 阿努布雷坎",
+	["阿努比萨斯哨兵"] = "安其拉神殿 入口两堆；反射过奥术的那只自动只打愤怒/虫群",
+	["沙尔图拉皇家卫士"] = "安其拉神殿 沙尔图拉",
+	["骑士"] = "卡拉赞之塔 国王",
+	["战车"] = "卡拉赞之塔 国王",
+	["主教"] = "卡拉赞之塔 国王",
+	["鲁普图兰的碎块"] = "卡拉赞之塔 鲁普图兰",
+	["摇摇欲坠的流放者"] = "卡拉赞之塔 鲁普图兰；碎块出现后不再补",
+	["恶魔之心"] = "卡拉赞之塔 鲁普图兰",
+	["红枭"] = "卡拉赞之塔 守护者纳尔穆恩",
+	["蓝枭"] = "卡拉赞之塔 守护者纳尔穆恩",
+}
+
+local function BuildHelpText()
+	local lines = {}
+	for index = 1, table.getn(HELP_LINES) do
+		table.insert(lines, HELP_LINES[index])
+	end
+	table.insert(lines, "")
+	table.insert(lines, "|cffFFD700非目标小怪补DoT名单|r  （「鸟德」页的「非目标小怪补DoT」开关控制）")
+	table.insert(lines, "    战斗中给周围已进战斗、名字在名单里、不是当前目标的怪先补虫群再补月火；血量低于30%、背后、视线外的不补。")
+	local text = Cat and Cat.db and Cat.db.profile and Cat.db.profile.bird and Cat.db.profile.bird.combat
+		and Cat.db.profile.bird.combat.multiDotNames or ""
+	local count = 0
+	for name in string.gfind(string.gsub(text, "，", ","), "[^,%s]+") do
+		count = count + 1
+		local note = MULTIDOT_NOTES[name]
+		if note then
+			table.insert(lines, "    |cffFFFFFF" .. name .. "|r    " .. note)
+		else
+			table.insert(lines, "    |cffFFFFFF" .. name .. "|r")
+		end
+	end
+	if count == 0 then
+		table.insert(lines, "    （名单为空）")
+	end
+	table.insert(lines, "    各种训练假人始终会补，方便打木桩测试。")
+	return lines
+end
 
 local function Print(message)
 	if DEFAULT_CHAT_FRAME then
@@ -24,6 +102,9 @@ end
 
 local function IsHidden(option)
 	if not option then
+		return true
+	end
+	if option.guiHidden then
 		return true
 	end
 	if type(option.hidden) == "function" then
@@ -170,6 +251,23 @@ end
 local function Refresh()
 	if not frame then
 		return
+	end
+
+	local category = categories[currentCategory]
+	if helpFrame then
+		if category and category.help then
+			local lines = BuildHelpText()
+			helpFrame.text:SetText(table.concat(lines, "\n"))
+			-- 窗口未显示时 GetHeight 可能偏小，按行数保底（长行按约150字节折一行）
+			local estimate = 0
+			for index = 1, table.getn(lines) do
+				estimate = estimate + 16 * math.max(1, math.ceil(string.len(lines[index]) / 150))
+			end
+			helpFrame.child:SetHeight(math.max(helpFrame.text:GetHeight(), estimate) + 10)
+			helpFrame:Show()
+		else
+			helpFrame:Hide()
+		end
 	end
 
 	local items = GetCurrentItems()
@@ -430,6 +528,54 @@ local function BuildCategories()
 			end)
 		end
 	end
+
+	local help = { key = "help", name = "使用说明", help = true }
+	help.button = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+	help.button:SetWidth(118)
+	help.button:SetHeight(28)
+	help.button:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -55 - table.getn(categories) * 36)
+	help.button:SetText(help.name)
+	table.insert(categories, help)
+	help.button.categoryIndex = table.getn(categories)
+	help.button:SetScript("OnClick", function()
+		currentCategory = this.categoryIndex
+		Refresh()
+	end)
+end
+
+local function CreateHelpPanel()
+	helpFrame = CreateFrame("ScrollFrame", "AutoCatSettingsHelpScroll", frame, "UIPanelScrollFrameTemplate")
+	helpFrame:SetPoint("TOPLEFT", frame, "TOPLEFT", CONTENT_LEFT, -54)
+	helpFrame:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -36, 18)
+
+	local width = PANEL_WIDTH - CONTENT_LEFT - 50
+	local child = CreateFrame("Frame", nil, helpFrame)
+	child:SetWidth(width)
+	local text = child:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	text:SetPoint("TOPLEFT", child, "TOPLEFT", 0, 0)
+	text:SetWidth(width)
+	text:SetJustifyH("LEFT")
+	text:SetJustifyV("TOP")
+	helpFrame.text = text
+	helpFrame.child = child
+	helpFrame:SetScrollChild(child)
+
+	helpFrame:EnableMouseWheel(true)
+	helpFrame:SetScript("OnMouseWheel", function()
+		local maxScroll = this:GetVerticalScrollRange()
+		local value = this:GetVerticalScroll() - arg1 * 40
+		if value < 0 then
+			value = 0
+		elseif value > maxScroll then
+			value = maxScroll
+		end
+		this:SetVerticalScroll(value)
+		local bar = getglobal(this:GetName() .. "ScrollBar")
+		if bar then
+			bar:SetValue(value)
+		end
+	end)
+	helpFrame:Hide()
 end
 
 local function CreateMinimapButton()
@@ -553,6 +699,7 @@ local function CreateFrameIfNeeded()
 	end
 
 	BuildCategories()
+	CreateHelpPanel()
 end
 
 function UI:Show()

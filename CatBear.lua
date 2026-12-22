@@ -31,31 +31,7 @@ local function SendChat(channel, message)
 end
 
 local function HasAuraContaining(name, unit)
-	unit = unit or "player"
-	local index = 1
-	while true do
-		local found, auraName = AC.Lib.GetBuffNameByIndex(unit, index)
-		if not found then
-			break
-		end
-		if string.find(auraName, name, 1, true) then
-			return true
-		end
-		index = index + 1
-	end
-
-	index = 1
-	while true do
-		local found, auraName = AC.Lib.GetDebuffNameByIndex(unit, index)
-		if not found then
-			break
-		end
-		if string.find(auraName, name, 1, true) then
-			return true
-		end
-		index = index + 1
-	end
-	return false
+	return AC.Lib.FindAuraContaining(name, unit) and true or false
 end
 
 local function GetRemainingHealthPercent(unit)
@@ -236,6 +212,7 @@ end
 
 -- 熊德主要战斗循环
 function Bear:PullAll(noTaunt)
+	AC.Event.NoteAction("bear")
 	-- 抉择技能
 	local health = GetRemainingHealthPercent("player")
 	local mana = UnitMana("player")
@@ -261,12 +238,16 @@ function Bear:PullAll(noTaunt)
 		AC.Lib.StartAttack()
 	end
 	
-	-- 使用共通饰品设置（使用缓存的可用性检查结果，需要有目标且在近战范围）
+	-- 熊德饰品设置（需要有目标且在近战范围）：none/use/boss
 	if AC.Lib.IsTargetInRange() then
-		if GetInventoryItemCooldown("player", 13) == 0 and AC.Options.trinketUpper == 1 and AC.TrinketUsable.upper then
+		local isBoss = AC.Lib.IsBossTarget()
+		local function TrinketEnabled(mode)
+			return mode == "use" or (mode == "boss" and isBoss)
+		end
+		if GetInventoryItemCooldown("player", 13) == 0 and TrinketEnabled(AC.Options.bear.trinketUpper) and AC.TrinketUsable.upper then
 			UseInventoryItem(13)
 		end
-		if GetInventoryItemCooldown("player", 14) == 0 and AC.Options.trinketBelow == 1 and AC.TrinketUsable.below then
+		if GetInventoryItemCooldown("player", 14) == 0 and TrinketEnabled(AC.Options.bear.trinketBelow) and AC.TrinketUsable.below then
 			UseInventoryItem(14)
 		end
 	end

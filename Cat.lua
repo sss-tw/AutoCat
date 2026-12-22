@@ -243,6 +243,7 @@ end
 
 -- 主函数，作为AutoCat表的方法
 AutoCat.Run = function(type)
+	AC.Event.NoteAction("cat")
 
 	-- 无参数强制打法类型，则通过配置来决定
 	-- 一键宏的技能模式，取值范围(1,2,3,4,5)
@@ -320,6 +321,7 @@ AutoCat.Run = function(type)
 	-- 确保在豹子形态下
 	if not AC.Lib.GetShape(3) then
 		CastSpellByName("猎豹形态(变形)")
+		return
 	end
 
 	-- 非战斗状态下根据设置决定是否进入潜行
@@ -445,18 +447,52 @@ end
 AC.Combat.t1 = nil
 AC.Combat.tigerFuryTimer = nil
 local TIGER_FURY_INTERVAL = 18
+local tigerFuryRequestedAt
 
 -- 对外暴露：清除猛虎之怒计时（供其他插件调用）
 function AC.Combat.ClearTigerFuryTimer()
     AC.Combat.tigerFuryTimer = nil
+    tigerFuryRequestedAt = nil
+end
+
+-- 只有施法成功或光环生效才开始计时。回能消息仅在缺少确认事件时兜底。
+function AC.Combat.ConfirmTigerFury(fromTick)
+    local now = GetTime()
+    if not tigerFuryRequestedAt then
+        -- 同一次猛虎可能依次收到施法、光环和聊天消息，不能反复延长计时。
+        if fromTick or (AC.Combat.tigerFuryTimer and now - AC.Combat.tigerFuryTimer < TIGER_FURY_INTERVAL) then
+            return
+        end
+    end
+    AC.Combat.tigerFuryTimer = fromTick and (now - 3) or now
+    tigerFuryRequestedAt = nil
+end
+
+local function TigerFuryAge()
+    local start = AC.Combat.tigerFuryTimer
+    return start and (GetTime() - start) or TIGER_FURY_INTERVAL
 end
 
 -- 对外暴露：获取猛虎之怒剩余计时（秒）
 function AC.Combat.GetTigerFuryRemaining()
-    if AC.Combat.tigerFuryTimer then
-        return math.max(0, TIGER_FURY_INTERVAL - (GetTime() - AC.Combat.tigerFuryTimer))
+    return math.max(0, TIGER_FURY_INTERVAL - TigerFuryAge())
+end
+
+local function TigerFuryPending()
+    return tigerFuryRequestedAt and GetTime() - tigerFuryRequestedAt < 0.35
+end
+
+local function TryTigerFury(myPower)
+    if AC.Options.tigerFury ~= 1 or myPower < 30 or TigerFuryAge() < TIGER_FURY_INTERVAL then
+        return false
     end
-    return 0
+    -- 等服务器确认期间不重复发猛虎，也不阻塞其他技能。失败或丢事件后允许重试。
+    if TigerFuryPending() then
+        return false
+    end
+    tigerFuryRequestedAt = GetTime()
+    CastSpellByName("猛虎之怒")
+    return true
 end
 
 local function IsEbonrocTarget()
@@ -482,7 +518,6 @@ end
 function AC.Combat.Bleed(useShapeshift, shredFiller)
     -- 初始化计时器
     if not AC.Combat.t1 then AC.Combat.t1 = GetTime() - 12 end
-    if not AC.Combat.tigerFuryTimer then AC.Combat.tigerFuryTimer = GetTime() - TIGER_FURY_INTERVAL end
     
     -- 获取当前状态
     local targetHealth = UnitHealth("target")
@@ -518,24 +553,11 @@ function AC.Combat.Bleed(useShapeshift, shredFiller)
         --     end
         -- else
             -- 否则按原逻辑：背对对手时装备撕裂神像，否则装备凶猛神像
-            if isBehind then
-                -- 检查是否已经装备撕裂神像
-                if not AC.Lib.CheckInventoryItemName(18, "撕裂神像") then
-                    UseItemByName("撕裂神像")
-                end
-            else
-                -- 检查是否已经装备凶猛神像
-                if not AC.Lib.CheckInventoryItemName(18, "凶猛神像") then
-                    UseItemByName("凶猛神像")
-                end
-            end
+            AC.Lib.EquipIdol(isBehind and "撕裂神像" or "凶猛神像")
         -- end
     end
     
-    -- 保持猛虎之怒（固定18秒计时版本，不依赖Buff检测）
-    if AC.Options.tigerFury == 1 and myPower >= 30 and (GetTime() - AC.Combat.tigerFuryTimer) >= TIGER_FURY_INTERVAL then
-        CastSpellByName("猛虎之怒")
-        AC.Combat.tigerFuryTimer = GetTime()
+    if TryTigerFury(myPower) then
         return
     end
 
@@ -618,7 +640,8 @@ function AC.Combat.Bleed(useShapeshift, shredFiller)
        not AC.Lib.Buff("狂暴") and not hasPredatorReveal and not AC.Event.IsClearcastHidden() and
        not AC.Lib.Buff("自然变形") and
        not AC.Lib.Buff("裂隙诅咒") and
-       (myPower < fillerEnergy - 24 or (AC.Combat.tigerFuryTimer and GetTime() - AC.Combat.tigerFuryTimer > 10 and myPower < AC.Config.rakeEnergy)) then
+       not TigerFuryPending() and
+       (myPower < fillerEnergy - 24 or (TigerFuryAge() > 10 and myPower < AC.Config.rakeEnergy)) then
         if useShapeshift then
             CastReshiftAndClearTigerFuryTimer()
         end
@@ -686,8 +709,6 @@ end
 
 -- 背刺猫攻击流程
 function AC.Combat.Backstab()
-    if not AC.Combat.tigerFuryTimer then AC.Combat.tigerFuryTimer = GetTime() - TIGER_FURY_INTERVAL end
-
     local myPower = UnitMana("player")
     local dmMana = AC.Lib.DriudMana()
     local comboPoints = GetComboPoints("target")
@@ -698,15 +719,10 @@ function AC.Combat.Backstab()
     -- 神像选择逻辑
     if AC.Options.idolDance == 1 then
         -- 背刺流直接装备撕裂神像
-        if not AC.Lib.CheckInventoryItemName(18, "撕裂神像") then
-            UseItemByName("撕裂神像")
-        end
+        AC.Lib.EquipIdol("撕裂神像")
     end
 
-    -- 保持猛虎之怒，与流血流共用固定18秒计时
-    if AC.Options.tigerFury == 1 and myPower >= 30 and (GetTime() - AC.Combat.tigerFuryTimer) >= TIGER_FURY_INTERVAL then
-        CastSpellByName("猛虎之怒")
-        AC.Combat.tigerFuryTimer = GetTime()
+    if TryTigerFury(myPower) then
         return
     end
 
@@ -759,12 +775,12 @@ function AC.Combat.Backstab()
     -- end
     -- 能量差一跳（20）以上才够撕碎时才重整，否则等一跳就能撕碎；
     -- 重整会顶掉猛虎，猛虎没跳够9秒时只在能量见底才重整
-    local tigerFuryAge = GetTime() - AC.Combat.tigerFuryTimer
-    local tigerFuryFresh = AC.Options.tigerFury == 1 and tigerFuryAge < 9
+    local tigerFuryFresh = AC.Options.tigerFury == 1 and TigerFuryAge() < 9
     if dmMana >= AC.Config.shapeshiftMana and gcdLeft < 0.05
        and not AC.Lib.Buff("狂暴") and not hasPredatorReveal and not AC.Event.IsClearcastHidden()
        and not AC.Lib.Buff("自然变形")
        and not AC.Lib.Buff("裂隙诅咒")
+       and not TigerFuryPending()
        and myPower < AC.Config.tearEnergy - 20
        and (not tigerFuryFresh or myPower < 10) then
         CastReshiftAndClearTigerFuryTimer()

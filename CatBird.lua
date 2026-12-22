@@ -203,26 +203,14 @@ function Bird:EquipIdolForSpell(nextSpell)
 		return false
 	end
 	
-	-- 检查神像是否在背包中
-	-- if not AC.Lib.HasItemInBag(idolName) then
-	-- 	self:DebugPrint("神像舞：背包中没有%s", idolName)
-	-- 	return false
-	-- end
-	
-	-- 检查是否已经装备了该神像
-	if AC.Lib.CheckInventoryItemName(18, idolName) then
-		-- 已经装备了，不做动作
-		return false
-	end
-	
-	-- 装备神像
-	UseItemByName(idolName)
+	if not AC.Lib.EquipIdol(idolName) then return false end
 	self:DebugPrint("神像舞：为技能%s装备%s", nextSpell, idolName)
 	return true
 end
 
 -- 鸟德主要战斗循环
 function Bird:CastAll()
+	AC.Event.NoteAction("bird")
 	-- 获取基础状态信息
 	local health = UnitHealth("player")
 	local maxHealth = UnitHealthMax("player")
@@ -274,12 +262,16 @@ function Bird:CastAll()
 		end
 	end
 
-	-- 使用共通饰品设置（进入战斗后才使用）
+	-- 鸟德饰品设置（进入战斗后才使用）：none/use/boss
 	if combat then
-		if GetInventoryItemCooldown("player", 13) == 0 and AC.Options.trinketUpper == 1 and AC.TrinketUsable.upper then
+		local isBoss = AC.Lib.IsBossTarget()
+		local function TrinketEnabled(mode)
+			return mode == "use" or (mode == "boss" and isBoss)
+		end
+		if GetInventoryItemCooldown("player", 13) == 0 and TrinketEnabled(AC.Options.bird.combat.trinketUpper) and AC.TrinketUsable.upper then
 			UseInventoryItem(13)
 		end
-		if GetInventoryItemCooldown("player", 14) == 0 and AC.Options.trinketBelow == 1 and AC.TrinketUsable.below then
+		if GetInventoryItemCooldown("player", 14) == 0 and TrinketEnabled(AC.Options.bird.combat.trinketBelow) and AC.TrinketUsable.below then
 			UseInventoryItem(14)
 		end
 	end
@@ -447,42 +439,14 @@ function Bird:IsInMoonkinForm()
 	return false
 end
 
--- 日蚀切换：只停当前这次星火，等下一次按键确认读条结束后再出手。
-local lastStoppedStarfire
+-- 日蚀刚触发时正在读的星火不打断：开读已触发公共冷却，打断后剩余时间只够约0.8发愤怒，不如星火伤害高
 local function WaitForSolarCast()
-	local castKey
 	if type(GetCastInfo) == "function" then
 		-- NP 没有活动读条时，不能再用旧的 SPELLCAST_START 覆盖它。
 		local cast = GetCastInfo()
-		if not cast or (cast.castRemainingMs or 0) <= 0 then
-			return false
-		end
-		if cast.castType ~= 0 then
-			return true
-		end
-		local name = GetSpellRecField and GetSpellRecField(cast.spellId, "name")
-		if cast.spellId ~= 25298 and name ~= "星火术" and name ~= "Starfire" then
-			return true
-		end
-		-- NP 会复用返回的表，只保存本次施法的标识。
-		castKey = cast.castId or cast.castStartS
-	else
-		-- 无 NP 时只认仍在施法的事件状态，开始时间仅用于去重。
-		if not AC.Event.playerCasting then
-			return false
-		end
-		local name = AC.Event.playerCastingSpell
-		if name ~= "星火术" and name ~= "Starfire" then
-			return true
-		end
-		castKey = AC.Event.lastPlayerCastStartTime
+		return cast and (cast.castRemainingMs or 0) > 0 or false
 	end
-
-	if castKey and castKey ~= lastStoppedStarfire and SpellStopCasting then
-		lastStoppedStarfire = castKey
-		SpellStopCasting()
-	end
-	return true
+	return AC.Event.playerCasting and true or false
 end
 
 -- 非目标小怪补DoT：按GUID施法（SuperWoW），当前目标不变。
@@ -508,6 +472,44 @@ local MULTIDOT_TURN_RAD = 0.3
 local multiDotBlocked = {}
 local multiDotLastCast = { guid = nil, time = 0 }
 local multiDotPlateScan = 0
+
+-- 圣所龙人的反射是临时光环，不能像安其拉哨兵一样记到脱战。
+local function IsSanctumDragonkin(unit)
+	local name = UnitName(unit)
+	return name == "圣所龙人" or name == "Sanctum Dragonkin"
+end
+
+local reflectNames = { ["反射"] = true, Reflection = true, Reflect = true }
+local function HasReflection(unit)
+	-- Nampower 可以直接读非当前目标的光环，不必切过去试打。
+	if type(GetUnitField) == "function" and type(GetSpellRecField) == "function" then
+		local ok, auras = pcall(GetUnitField, unit, "aura")
+		if ok and type(auras) == "table" then
+			for i = 1, 32 do
+				local id = auras[i]
+				if type(id) == "number" and id > 0 then
+					local found, name = pcall(GetSpellRecField, id, "name")
+					if found and reflectNames[name] then
+						return true
+					end
+				end
+			end
+			return false
+		end
+	end
+	for i = 1, 32 do
+		local found, name = AC.Lib.GetBuffNameByIndex(unit, i)
+		if not found then
+			break
+		end
+		if reflectNames[name] then
+			return true
+		end
+	end
+	return false
+end
+
+local reflectWaiting, nextReflectScan = nil, 0
 
 local minimapArrow, minimapArrowSearched
 local function GetPlayerFacingRad()
@@ -571,6 +573,7 @@ local multiDotFrame = CreateFrame("Frame")
 pcall(multiDotFrame.RegisterEvent, multiDotFrame, "UNIT_CASTEVENT")
 pcall(multiDotFrame.RegisterEvent, multiDotFrame, "UNIT_COMBAT_GUID")
 pcall(multiDotFrame.RegisterEvent, multiDotFrame, "SPELL_MISS_SELF")
+pcall(multiDotFrame.RegisterEvent, multiDotFrame, "SPELL_MISS_OTHER")
 multiDotFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 multiDotFrame:RegisterEvent("UI_ERROR_MESSAGE")
 
@@ -592,6 +595,22 @@ multiDotFrame:SetScript("OnEvent", function()
 		multiDotTried = {}
 		multiDotAppeared = {}
 		multiDotBlocked = {}
+		AC.Lib.reflectArcane = {}
+		AC.Lib.reflectNature = {}
+		reflectWaiting = nil
+		return
+	end
+	-- 未命中类型11是反射；火焰和奥术反射是同一个技能，别人的火焰法术被反也说明月火会被反
+	if (event == "SPELL_MISS_SELF" or event == "SPELL_MISS_OTHER") and arg4 == 11 and arg2
+		and not IsSanctumDragonkin(arg2) then
+		local school = type(GetSpellRecField) == "function" and GetSpellRecField(arg3, "school")
+		if school == 6 or school == 2 then
+			AC.Lib.reflectArcane[arg2] = true
+		elseif school == 3 then
+			AC.Lib.reflectNature[arg2] = true
+		end
+	end
+	if event == "SPELL_MISS_OTHER" then
 		return
 	end
 	-- 只把紧跟在补DoT之后的朝向/视线错误算到那只怪头上
@@ -656,8 +675,8 @@ local function GetMultiDotNames()
 end
 
 local function HasMyDot(spellName, guid)
-	if Cursive and Cursive.curses and Cursive.curses:HasCurse(spellName, guid) then
-		return true
+	if AC.Event.nampowerEnabled then
+		return AC.Event.HasMyDot(spellName, guid)
 	end
 	local mine = multiDotMine[guid]
 	return mine and mine[spellName] and GetTime() - mine[spellName] < MULTIDOT_DURATION or false
@@ -699,7 +718,7 @@ local function CanCastDotNow()
 	return AC.Lib.GetSpellCooldown("月火术") <= 0
 end
 
--- 遍历能拿到GUID的周围单位：事件记录、Cursive、队友目标、鼠标指向、当前目标
+-- 遍历能拿到GUID的周围单位：事件记录、姓名板、队友目标、鼠标指向、当前目标
 local function ForEachKnownGuid(fn)
 	local visited = {}
 	local function visit(guid)
@@ -727,11 +746,6 @@ local function ForEachKnownGuid(fn)
 			visit(guid)
 		end
 	end
-	if Cursive and Cursive.core and Cursive.core.guids then
-		for guid in pairs(Cursive.core.guids) do
-			visit(guid)
-		end
-	end
 	local prefix, count = "party", GetNumPartyMembers()
 	if GetNumRaidMembers() > 0 then
 		prefix, count = "raid", GetNumRaidMembers()
@@ -744,6 +758,62 @@ local function ForEachKnownGuid(fn)
 	visit(mouseGuid)
 	local _, targetGuid = UnitExists("target")
 	visit(targetGuid)
+end
+
+-- 只换到已进战、面前能打的怪。没有替代目标时保留龙人，每次按键都检查反射是否消失。
+local function WaitForSanctumReflection()
+	if not IsSanctumDragonkin("target") or not HasReflection("target") then
+		reflectWaiting = nil
+		return false
+	end
+	local _, guid = UnitExists("target")
+	local key = guid or "target"
+	local now = GetTime()
+	if reflectWaiting == key and now < nextReflectScan then
+		return true
+	end
+	nextReflectScan = now + 0.25
+
+	local best, bestHealth = nil, 0
+	local function consider(unit)
+		if not UnitExists(unit) or UnitIsUnit(unit, "target") or UnitIsPlayer(unit)
+			or UnitIsDead(unit) or not UnitAffectingCombat(unit) or not UnitCanAttack("player", unit)
+			or (UnitIsVisible and not UnitIsVisible(unit)) then
+			return
+		end
+		local hp = UnitHealth(unit) or 0
+		if hp <= bestHealth or IsMultiDotBlocked(unit) or not MultiDotReachable(unit)
+			or HasReflection(unit) or AC.Lib.reflectArcane[unit] or AC.Lib.reflectNature[unit] then
+			return
+		end
+		-- 索尔纽斯转阶段仍在战斗中，但睡眠时不能选回去。
+		if UnitName(unit) == "索尔纽斯" and AC.Lib.Buff("Sleep Visual DND", unit) then
+			return
+		end
+		best, bestHealth = unit, hp
+	end
+	if UnitAffectingCombat("player") then
+		if type(SetAutoloot) == "function" then
+			ForEachKnownGuid(consider)
+		else
+			local raid = GetNumRaidMembers() > 0
+			local count = raid and GetNumRaidMembers() or GetNumPartyMembers()
+			for i = 1, count do
+				consider((raid and "raid" or "party") .. i .. "target")
+			end
+		end
+	end
+	if best then
+		TargetUnit(best)
+		if UnitIsUnit("target", best) then
+			AC.Event.ShowHint("reflectSwitch", "圣所龙人反射，已切换至" .. UnitName("target"))
+			reflectWaiting = nil
+			return false
+		end
+	end
+	AC.Event.ShowHint("reflectWait", "圣所龙人反射，暂无可切换目标")
+	reflectWaiting = key
+	return true
 end
 
 -- 返回 true 表示本次按键已对非目标小怪施法
@@ -822,6 +892,9 @@ end
 
 -- 对指定GUID补一个DoT；已有、免疫或刚尝试过则跳过
 function Bird:TryDotGuid(guid, spellName, reason)
+	if IsSanctumDragonkin(guid) and HasReflection(guid) then
+		return false
+	end
 	local now = GetTime()
 	local key = guid .. spellName
 	local immune
@@ -839,6 +912,7 @@ function Bird:TryDotGuid(guid, spellName, reason)
 	multiDotLastCast.key = key
 	multiDotLastCast.time = now
 	self:EquipIdolForSpell(spellName)
+	AC.Event.NoteAction("dot")
 	CastSpellByName(spellName, guid)
 	self:DebugPrint("%s补%s：%s", reason, spellName, UnitName(guid) or guid)
 	return true
@@ -877,6 +951,9 @@ local function SanvCanHit(guid)
 	return true
 end
 
+local sanvSeenTime = 0
+local sanvScanTime = 0
+
 -- 返回 true 表示本次按键已处理完（补了DoT或清掉了目标）
 function Bird:SanvControl()
 	if not UnitAffectingCombat("player") or type(SetAutoloot) ~= "function" then
@@ -886,6 +963,14 @@ function Bird:SanvControl()
 	local targetName = UnitName("target")
 	local active = targetName == SANV_BOSS or targetName == SANV_VOID or targetName == SANV_SHADOW
 		or SANV_BIG[targetName] or SANV_SMALL[targetName]
+	-- 宏一帧会触发好几次，不在村长战斗时每秒只扫一次周围单位找村长
+	local now = GetTime()
+	if not active and now - sanvSeenTime > 2 then
+		if now - sanvScanTime < 1 then
+			return false
+		end
+		sanvScanTime = now
+	end
 	local boss
 	local voids, bigs, smalls = {}, {}, {}
 	ForEachKnownGuid(function(guid)
@@ -893,6 +978,7 @@ function Bird:SanvControl()
 		if name == SANV_BOSS then
 			if not UnitIsDead(guid) then
 				active = true
+				sanvSeenTime = now
 				if SanvCanHit(guid) then
 					boss = guid
 				end
@@ -964,9 +1050,215 @@ function Bird:SanvControl()
 	return false
 end
 
+-- 智能斩杀：按目标最近2秒的掉血速度估算还能活多久，读条落地前会死就换成能打上的法术
+-- 回测：实际读条时间直接作门槛最好，打折只会多漏、误判不减；数据不足1秒不预测
+local EXECUTE_WINDOW = 2
+local EXECUTE_MIN_SPAN = 1
+local EXECUTE_DEFAULT_CAST = { ["愤怒"] = 1.3, ["星火术"] = 2.0 }
+-- 日志里愤怒飞行时间中位0.67秒、九成在1.43秒内，对应每秒约20码
+local WRATH_SPEED = 20
+local WRATH_FLIGHT_DEFAULT = 0.67
+local executeCastTimes = { ["愤怒"] = {}, ["星火术"] = {} }
+-- 团员目标也一直记录，切过去时马上就有掉血数据；键为GUID，没有SuperWoW时只记当前目标
+local executeHistory = {}
+local executeLastSample = 0
+local executeLastPrune = 0
+local executeLastCastKey
+local executeSticky = { key = nil, spell = nil, time = 0 }
+
+local function ExecuteUnitKey(unit)
+	local exists, guid = UnitExists(unit)
+	if not exists then
+		return nil
+	end
+	if guid then
+		return guid
+	end
+	if unit == "target" then
+		return (UnitName("target") or "") .. (UnitHealthMax("target") or 0)
+	end
+	return nil
+end
+
+local function SampleExecuteUnit(unit, now)
+	local key = ExecuteUnitKey(unit)
+	if not key or UnitIsDead(unit) then
+		return
+	end
+	local h = executeHistory[key]
+	if not h then
+		h = { t = {}, hp = {} }
+		executeHistory[key] = h
+	end
+	if h.last == now then
+		return
+	end
+	h.last = now
+	table.insert(h.t, now)
+	table.insert(h.hp, UnitHealth(unit))
+	while h.t[1] and now - h.t[1] > EXECUTE_WINDOW + 0.2 do
+		table.remove(h.t, 1)
+		table.remove(h.hp, 1)
+	end
+end
+
+local executeFrame = CreateFrame("Frame")
+executeFrame:SetScript("OnUpdate", function()
+	local now = GetTime()
+	if now - executeLastSample < 0.1 then
+		return
+	end
+	executeLastSample = now
+	if not UnitAffectingCombat("player") then
+		if next(executeHistory) then
+			executeHistory = {}
+		end
+		return
+	end
+	SampleExecuteUnit("target", now)
+	SampleExecuteUnit("mouseover", now)
+	local prefix, count = "party", GetNumPartyMembers()
+	if GetNumRaidMembers() > 0 then
+		prefix, count = "raid", GetNumRaidMembers()
+	end
+	for i = 1, count do
+		SampleExecuteUnit(prefix .. i .. "target", now)
+	end
+	if now - executeLastPrune > 1 then
+		executeLastPrune = now
+		for key, h in pairs(executeHistory) do
+			if now - h.last > 3 then
+				executeHistory[key] = nil
+			end
+		end
+	end
+
+	-- 急速、自然之赐、昼至夜至都会改读条时间，直接记实际读条，取最近5次最短的（偏保守）
+	if type(GetCastInfo) == "function" then
+		local cast = GetCastInfo()
+		if cast and cast.castType == 0 and (cast.castDurationMs or 0) > 0 then
+			local castKey = cast.castStartS
+			if castKey ~= executeLastCastKey then
+				executeLastCastKey = castKey
+				local list = executeCastTimes[MultiDotSpellName(cast.spellId) or ""]
+				if list then
+					table.insert(list, cast.castDurationMs / 1000)
+					if table.getn(list) > 5 then
+						table.remove(list, 1)
+					end
+				end
+			end
+		end
+	end
+end)
+
+local function EstimateCastTime(spellName)
+	local list = executeCastTimes[spellName]
+	local best = EXECUTE_DEFAULT_CAST[spellName]
+	for i = 1, table.getn(list) do
+		if list[i] < best then
+			best = list[i]
+		end
+	end
+	return best
+end
+
+local function EstimateTargetLife(key)
+	local h = key and executeHistory[key]
+	local n = h and table.getn(h.t) or 0
+	if n < 2 then
+		return nil
+	end
+	local oldest
+	for i = 1, n do
+		if h.t[n] - h.t[i] <= EXECUTE_WINDOW then
+			oldest = i
+			break
+		end
+	end
+	if not oldest or h.t[n] - h.t[oldest] < EXECUTE_MIN_SPAN then
+		return nil
+	end
+	local rate = (h.hp[oldest] - h.hp[n]) / (h.t[n] - h.t[oldest])
+	if rate <= 0 then
+		return nil
+	end
+	return h.hp[n] / rate
+end
+
+local function WrathFlightTime()
+	if AC.Event.UnitXP_SP3 then
+		local ok, distance = pcall(UnitXP, "distanceBetween", "player", "target")
+		if ok and tonumber(distance) then
+			return tonumber(distance) / WRATH_SPEED
+		end
+	end
+	return WRATH_FLIGHT_DEFAULT
+end
+
+-- 返回实际要施放的法术和预计寿命：星火读不完但愤怒读得完就打愤怒，都读不完就打月火
+function Bird:ChooseExecuteSpell(spellName, arcaneImmune, natureImmune)
+	if not AC.Options.bird.combat.smartExecute then
+		return spellName
+	end
+	-- 读条中按键施放不出去，这时换成瞬发月火会被Nampower排进队列
+	if type(GetCastInfo) == "function" then
+		local cast = GetCastInfo()
+		if cast and (cast.castRemainingMs or 0) > 0 then
+			return spellName
+		end
+	elseif AC.Event.playerCasting then
+		return spellName
+	end
+	local key = ExecuteUnitKey("target")
+	local now = GetTime()
+	local life = EstimateTargetLife(key)
+	local choice = spellName
+	if life then
+		local gcd = AC.Lib.GetSpellCooldown("月火术")
+		if life < gcd + EstimateCastTime(spellName) then
+			-- 已经在斩杀了，愤怒飞不到只亏一发月火的差价，所以这里算上飞行时间
+			if spellName == "星火术" and not natureImmune
+				and life >= gcd + EstimateCastTime("愤怒") + WrathFlightTime() then
+				choice = "愤怒"
+			elseif not arcaneImmune and not AC.Lib.ShouldAvoidDots("target") then
+				choice = "月火术"
+			end
+		end
+	end
+	-- 寿命在门槛附近时每0.1秒的波动会让决定来回跳，排进队列的月火又被读条顶掉
+	if choice ~= spellName then
+		executeSticky.key, executeSticky.spell, executeSticky.time = key, choice, now
+	elseif key and executeSticky.key == key and now - executeSticky.time < 1 then
+		local sticky = executeSticky.spell
+		if (sticky == "月火术" and not arcaneImmune)
+			or (sticky == "愤怒" and spellName == "星火术" and not natureImmune) then
+			choice = sticky
+		end
+	end
+	return choice, life
+end
+
 -- 鸟德战斗流程（DruidBird技能释放逻辑 + AutoCat buff判断）
 function Bird:BirdCombatFlow()
 	if AC.Options.bird.combat.sanvControl and self:SanvControl() then
+		return
+	end
+	-- 复生、驱散或选中队友后仍有目标，但不能对其施放伤害法术。
+	if not UnitExists("target") then
+		AC.Event.ShowHint("target", "请选择敌对目标")
+		return
+	elseif UnitIsDead("target") then
+		AC.Event.ShowHint("target", "目标已死亡，请切换目标")
+		return
+	elseif not UnitCanAttack("player", "target") then
+		AC.Event.ShowHint("target", (UnitName("target") or "当前目标") .. "不可攻击，请切换目标")
+		return
+	elseif UnitName("target") == "索尔纽斯" and AC.Lib.Buff("Sleep Visual DND", "target") then
+		AC.Event.ShowHint("target", "索尔纽斯沉睡中，请切换小怪")
+		return
+	end
+	if WaitForSanctumReflection() then
 		return
 	end
 
@@ -975,11 +1267,6 @@ function Bird:BirdCombatFlow()
 	local targetHealthPercent = 0
 	if targetMaxHealth and targetMaxHealth > 0 then
 		targetHealthPercent = (targetHealth / targetMaxHealth) * 100
-	end
-	
-	-- 没有目标时不继续
-	if not UnitExists("target") then
-		return
 	end
 	
 	-- 新逻辑不再依赖Eclipse状态，但保留用于调试
@@ -1024,6 +1311,18 @@ function Bird:BirdCombatFlow()
 		return false
 	end
 
+	local function CastNuke(spellName)
+		local spell, life = self:ChooseExecuteSpell(spellName, targetArcaneImmune, targetNatureImmune)
+		if spell ~= spellName then
+			self:EquipIdolForSpell(spell)
+			self:DebugPrint("智能斩杀：目标约%.1f秒后死亡，%s改为%s", life or 0, spellName, spell)
+		end
+		CastSpellByName(spell)
+		if spell == "月火术" then
+			AC.Event.lastMoonfireTime = GetTime()
+		end
+	end
+
 	local function CastWrathOrFallback(reason)
 		if targetNatureImmune then
 			if CanDebuff("月火术") and not holdMoonfireForGrace then
@@ -1035,12 +1334,12 @@ function Bird:BirdCombatFlow()
 			end
 
 			self:EquipIdolForSpell("星火术")
-			CastSpellByName("星火术")
+			CastNuke("星火术")
 			self:DebugPrint("%s：目标自然免疫，跳过愤怒并改打星火术", reason)
 			return
 		end
 
-		CastSpellByName("愤怒")
+		CastNuke("愤怒")
 	end
 
 	-- 打愤怒前先补虫群（若目标没有虫群）
@@ -1135,6 +1434,7 @@ function Bird:BirdCombatFlow()
 
 	-- 两种系别都免疫时不施放伤害法术
 	if targetArcaneImmune and targetNatureImmune then
+		AC.Event.ShowHint("immune", "目标免疫或反射奥术和自然，请切换目标")
 		self:DebugPrint("目标同时免疫奥术和自然：停止施放伤害法术")
 		return
 	end
@@ -1175,7 +1475,7 @@ function Bird:BirdCombatFlow()
 			return
 		end
 		self:EquipIdolForSpell("星火术")
-		CastSpellByName("星火术")
+		CastNuke("星火术")
 		self:DebugPrint("目标自然免疫：只使用星火术/月火术")
 		return
 	end
@@ -1193,7 +1493,7 @@ function Bird:BirdCombatFlow()
 			return
 		end
 		self:EquipIdolForSpell("星火术")
-		CastSpellByName("星火术")
+		CastNuke("星火术")
 		self:DebugPrint("欧曼诺斯共鸣<%s>：只打奥术（星火/月火）", ormanosBuff or "")
 		return
 	end
@@ -1247,7 +1547,7 @@ function Bird:BirdCombatFlow()
 		end
 		-- 神像舞：装备潮汐神像
 		self:EquipIdolForSpell("星火术")
-		CastSpellByName("星火术")
+		CastNuke("星火术")
 		self:DebugPrint("月蚀：星火术(剩余%.1f秒)", lunarTimeLeft or 0)
 		return
 	end
@@ -1277,7 +1577,7 @@ function Bird:BirdCombatFlow()
 		end
 		-- 神像舞：装备潮汐神像
 		self:EquipIdolForSpell("星火术")
-		CastSpellByName("星火术")
+		CastNuke("星火术")
 		self:DebugPrint("昼至状态：星火术")
 		return
 	end
@@ -1300,7 +1600,7 @@ function Bird:BirdCombatFlow()
 			return
 		end
 		self:EquipIdolForSpell("星火术")
-		CastSpellByName("星火术")
+		CastNuke("星火术")
 		self:DebugPrint("昼至夜至冲突/空窗：星火术")
 		return
 	end
@@ -1396,6 +1696,7 @@ end
 
 -- 鸟德手动命令：有限无敌药水 -> 饰品 -> 飓风（鼠标为圆心）
 function Bird:ExecuteHurricaneCombo()
+	AC.Event.NoteAction("bird")
 	-- 正在读条/引导时不重复执行，避免重复触发
 	if (CastingBarFrame and (CastingBarFrame.casting or CastingBarFrame.channeling))
 		or (SpellIsTargeting and SpellIsTargeting()) then

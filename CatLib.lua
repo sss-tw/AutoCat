@@ -32,55 +32,6 @@ function AC.Lib.StartAttack()
 	for A=1,172 do if IsAttackAction(A)then if not IsCurrentAction(A)then UseAction(A) end end end
 end
 
--- 获取对象buff
-function AC.Lib.Buffed(buffname, unit)
-	CatPlusTooltip:SetOwner(UIParent, "ANCHOR_NONE");
-	if (not buffname) then
-		return;
-	end;
-	if (not unit) then
-		unit="player";
-	end;
-	if string.lower(unit) == "mainhand" then
-		CatPlusTooltip:ClearLines();
-		CatPlusTooltip:SetInventoryItem("player",GetInventorySlotInfo("MainHandSlot"));
-		for i = 1,CatPlusTooltip:NumLines() do
-			if getglobal("CatPlusTooltipTextLeft"..i):GetText() == buffname then
-				return true
-			end;
-		end
-		return false
-	end
-	if string.lower(unit) == "offhand" then
-		CatPlusTooltip:ClearLines();
-		CatPlusTooltip:SetInventoryItem("player",GetInventorySlotInfo("SecondaryHandSlot"));
-		for i=1,CatPlusTooltip:NumLines() do
-			if getglobal("CatPlusTooltipTextLeft"..i):GetText() == buffname then
-				return true
-			end;
-		end
-		return false
-	end
-	local i = 1;
-	while UnitBuff(unit, i) do
-		CatPlusTooltip:ClearLines();
-		CatPlusTooltip:SetUnitBuff(unit,i);
-		if CatPlusTooltipTextLeft1:GetText() == buffname then
-			return true, i
-		end;
-		i = i + 1;
-	end;
-	local i = 1;
-	while UnitDebuff(unit, i) do
-		CatPlusTooltip:ClearLines();
-		CatPlusTooltip:SetUnitDebuff(unit,i);
-		if CatPlusTooltipTextLeft1:GetText() == buffname then
-			return true, i
-		end;
-		i = i + 1;
-	end;
-end
-
 function AC.Lib.PlayerBuffNameByIndex(index)
 	CatPlusTooltip:SetOwner(UIParent, "ANCHOR_NONE");
 	CatPlusTooltip:SetPlayerBuff(index);
@@ -148,38 +99,101 @@ local function FindLegacyPlayerAuraIndex(buffName)
 	return -1
 end
 
--- 优先通过 Nampower 的完整光环数组查找玩家光环。
--- 返回值：Nampower读取成功、是否找到、原生玩家光环句柄、spellId、0-based原始aura槽。
-local function FindPlayerAuraByNampower(buffName)
+local auraNameCache = {}
+local function AuraSpellName(spellId)
+	local name = auraNameCache[spellId]
+	if name == nil then
+		local succeeded, value = pcall(GetSpellRecField, spellId, "name")
+		name = succeeded and type(value) == "string" and value or false
+		auraNameCache[spellId] = name
+	end
+	return name
+end
+
+local function IsHiddenAura(spellId)
+	if type(IsAuraHidden) ~= "function" then
+		return false
+	end
+	local succeeded, value = pcall(IsAuraHidden, spellId)
+	return succeeded and (value == 1 or value == true or value == "1")
+end
+
+-- 用 Nampower 的完整光环数组（1-32 buff，33-48 debuff）查找单位光环，unit 可以是单位ID或GUID。
+-- match(name) 返回 true 即命中。返回值：Nampower读取成功、是否找到、spellId、1-based aura槽、光环名。
+-- 自身光环跳过隐藏光环（天赋被动等），其他单位不跳过，原生界面能看到的视觉光环也要认。
+local function FindAuraByNampower(unit, match)
 	if type(GetUnitField) ~= "function" or type(GetSpellRecField) ~= "function" then
 		return false
 	end
 
-	local succeeded, auras = pcall(GetUnitField, "player", "aura")
+	local succeeded, auras = pcall(GetUnitField, unit, "aura")
 	if not succeeded or type(auras) ~= "table" then
 		return false
 	end
 
-	for slot, spellId in pairs(auras) do
-		if type(slot) == "number" and type(spellId) == "number" and spellId > 0 then
-			local hidden = false
-			if type(IsAuraHidden) == "function" then
-				local hiddenSucceeded, hiddenValue = pcall(IsAuraHidden, spellId)
-				if hiddenSucceeded and (hiddenValue == 1 or hiddenValue == true or hiddenValue == "1") then
-					hidden = true
-				end
-			end
-
-			if not hidden then
-				local nameSucceeded, name = pcall(GetSpellRecField, spellId, "name")
-				if nameSucceeded and name == buffName then
-					return true, true, -1, spellId, slot - 1
-				end
+	local skipHidden = unit == "player"
+	for slot = 1, 48 do
+		local spellId = auras[slot]
+		if type(spellId) == "number" and spellId > 0 and not (skipHidden and IsHiddenAura(spellId)) then
+			local name = AuraSpellName(spellId)
+			if name and match(name) then
+				return true, true, spellId, slot, name
 			end
 		end
 	end
 
-	return true, false, -1, nil, nil
+	return true, false
+end
+
+-- 返回值：Nampower读取成功、是否找到、原生玩家光环句柄、spellId、0-based原始aura槽。
+local function FindPlayerAuraByNampower(buffName)
+	local available, found, spellId, slot = FindAuraByNampower("player", function(name)
+		return name == buffName
+	end)
+	if not available then
+		return false
+	end
+	if not found then
+		return true, false, -1, nil, nil
+	end
+	return true, true, -1, spellId, slot - 1
+end
+
+-- 单位身上是否有名字包含 text 的光环（buff 或 debuff），返回 (found, 光环名)
+function AC.Lib.FindAuraContaining(text, unit)
+	unit = unit or "player"
+	local available, found, _, _, auraName = FindAuraByNampower(unit, function(name)
+		return string.find(name, text, 1, true) ~= nil
+	end)
+	if available then
+		if not found and unit == "player" and AC.Event.IsHiddenBuffActive and AC.Event.IsHiddenBuffActive(text) then
+			return true, text
+		end
+		return found, auraName
+	end
+
+	for i = 1, 64 do
+		local ok, name = AC.Lib.GetBuffNameByIndex(unit, i)
+		if not ok then
+			break
+		end
+		if string.find(name, text, 1, true) then
+			return true, name
+		end
+	end
+	for i = 1, 64 do
+		local ok, name = AC.Lib.GetDebuffNameByIndex(unit, i)
+		if not ok then
+			break
+		end
+		if string.find(name, text, 1, true) then
+			return true, name
+		end
+	end
+	if unit == "player" and AC.Event.IsHiddenBuffActive and AC.Event.IsHiddenBuffActive(text) then
+		return true, text
+	end
+	return false
 end
 
 -- 查找 Aura（BUFF 或 DEBUFF）并返回 (found, index)
@@ -215,6 +229,16 @@ function AC.Lib.Buff(buffName, unit)
 			return true
 		end
 	else
+		local nampowerAvailable, found, spellId, auraSlot = FindAuraByNampower(unit, function(name)
+			return name == buffName
+		end)
+		if nampowerAvailable then
+			if found then
+				return true, auraSlot, spellId
+			end
+			return false, -1
+		end
+
 		-- 扫描debuff位
 		for i = 1, maxIndex do
 			-- 通过索引尝试访问buff
@@ -305,6 +329,9 @@ end
 -- 获取技能是否CD结束
 function AC.Lib.SpellReady(name)
 	local spell_id = AC.Lib.GetSpellID(name)
+	if not spell_id then
+		return false
+	end
 	if GetSpellCooldown(spell_id, "spell") == 0 then
 		return true
 	end
@@ -320,22 +347,37 @@ function AC.Lib.SpellReadyOffset(name, offset)
 	return false
 end
 
+-- 没学会的法术当作一直在冷却
 function AC.Lib.GetSpellCooldown(spell)
 	local i = AC.Lib.GetSpellID(spell)
+	if not i then
+		return 999
+	end
 	local start, dur = GetSpellCooldown(i, "spell")
 	local time = dur-(GetTime()-start);
 	if time < 0 then time=0 end
 	return time
 end
 
+-- 学新技能或换天赋会挪动法术书位置，缓存的位置每次先核对名字
+local spellIdCache = {}
 function AC.Lib.GetSpellID(name)
-	local i = 0
-	local spellName = nil
-	while spellName ~= name do
+	local cached = spellIdCache[name]
+	if cached and GetSpellName(cached, "spell") == name then
+		return cached
+	end
+	local i = 1
+	local spellName = GetSpellName(i, "spell")
+	while spellName do
+		if spellName == name then
+			spellIdCache[name] = i
+			return i
+		end
 		i = i + 1
 		spellName = GetSpellName(i, "spell")
 	end
-	return i
+	spellIdCache[name] = nil
+	return nil
 end
 
 -- 获取当前姿态，战士、德鲁伊可用
@@ -358,11 +400,13 @@ function AC.Lib.DriudMana()
 	return AC.Config.manaValue
 end
 
--- 查找背包中的物品（内部函数，返回bag和slot）
+-- 查找、冷却扫描和使用都按同一套背包格号处理。
+local Bags = AutoCat_BackpackSlots
+
 local function FindItemInBag(itemName)
     for bag = 0, 4 do
-        for slot = 1, GetContainerNumSlots(bag) do
-            local itemLink = GetContainerItemLink(bag, slot)
+        for slot = 1, Bags.GetContainerNumSlots(bag) do
+            local itemLink = Bags.GetContainerItemLink(bag, slot)
             if itemLink then
                 local _, _, name = string.find(itemLink, "%[(.-)%]")
                 if name == itemName then
@@ -380,6 +424,17 @@ function AC.Lib.HasItemInBag(itemName)
 	return bag ~= nil
 end
 
+-- 神像是装备，不需要扫描消耗品冷却，也不依赖全局宏函数。
+function AC.Lib.EquipIdol(itemName)
+	if AC.Lib.CheckInventoryItemName(18, itemName) then return false end
+	local bag, slot = FindItemInBag(itemName)
+	if not bag then return false end
+	local _, _, locked = Bags.GetContainerItemInfo(bag, slot)
+	if locked then return false end
+	Bags.UseContainerItem(bag, slot)
+	return true
+end
+
 -- 使用背包中物品
 function AC.Lib.UseItemByName(itemName)
 	local bag, slot = FindItemInBag(itemName)
@@ -395,7 +450,7 @@ function AC.Lib.UseItemByName(itemName)
 	
 	-- 清除之前的内容并设置当前物品
 	AC.ItemScanTooltip:ClearLines()
-	AC.ItemScanTooltip:SetBagItem(bag, slot)
+	Bags.SetBagItem(AC.ItemScanTooltip, bag, slot)
 	
 	-- 扫描tooltip文本查找冷却时间相关字样
 	local hasCooldownRemaining = false
@@ -417,7 +472,7 @@ function AC.Lib.UseItemByName(itemName)
 	end
 	
 	-- 没有冷却时间剩余，正常使用物品
-	UseContainerItem(bag, slot)
+	Bags.UseContainerItem(bag, slot)
 	return true
 end
 
@@ -790,6 +845,15 @@ local natureImmuneList = {
 	["魔力亲和"] = true,
 }
 
+-- 战斗中反射过奥术/自然法术的怪（按GUID）：阿努比萨斯哨兵的反射技能每次开怪随机，只能等反射发生后再记
+AC.Lib.reflectArcane = {}
+AC.Lib.reflectNature = {}
+
+local function IsReflecting(list, unit)
+	local _, guid = UnitExists(unit)
+	return guid and list[guid] or false
+end
+
 -- 不使用持续伤害技能的目标
 local noDotList = {
 	["血领主曼多基尔"] = true,
@@ -896,6 +960,16 @@ function AC.Lib.GetOrmanosDamageBonus(unit)
 		return nil
 	end
 
+	local available, found, _, _, auraName = FindAuraByNampower(unit, function(name)
+		return ormanosDamageBonus[name] ~= nil
+	end)
+	if available then
+		if found then
+			return ormanosDamageBonus[auraName], auraName
+		end
+		return nil
+	end
+
 	local i = 1
 	while true do
 		local found, name = AC.Lib.GetBuffNameByIndex(unit, i)
@@ -941,7 +1015,7 @@ function AC.Lib.IsArcaneImmune(unit)
 		return true
 	end
 
-	return false
+	return IsReflecting(AC.Lib.reflectArcane, unit)
 end
 
 -- 检验单位是否自然免疫
@@ -962,7 +1036,7 @@ function AC.Lib.IsNatureImmune(unit)
 		return true
 	end
 
-	return false
+	return IsReflecting(AC.Lib.reflectNature, unit)
 end
 
 -- 检查目标是否在近战距离内（用于饰品等物品使用）
@@ -1034,32 +1108,49 @@ function AC.Lib.IsPlayerMoving()
 	return false
 end
 
+-- 这两个团本的随从也可能是骷髅级或超过20万血，只认名单中的目标。
+local naxxBosses = {
+	["阿努布雷坎"] = true, ["黑女巫法琳娜"] = true, ["迈克斯纳"] = true,
+	["瘟疫使者诺斯"] = true, ["肮脏的希尔盖"] = true, ["洛欧塞布"] = true,
+	["教官拉苏维奥斯"] = true, ["收割者戈提克"] = true,
+	["库尔塔兹领主"] = true, ["瑟里耶克爵士"] = true,
+	["女公爵布劳缪克丝"] = true, ["大领主莫格莱尼"] = true,
+	["帕奇维克"] = true, ["格罗布鲁斯"] = true, ["格拉斯"] = true,
+	["塔迪乌斯"] = true, ["萨菲隆"] = true, ["克尔苏加德"] = true,
+}
+
+local karazhanBosses = {
+	["守护者纳尔穆恩"] = true, ["魔网观察者因塔苟斯"] = true,
+	["阿诺玛鲁斯"] = true, ["麦迪文的回响"] = true,
+	-- 棋盘保留主要棋子，不含兵卒、损坏的战车等召唤物。
+	["国王"] = true, ["皇后"] = true, ["战车"] = true, ["主教"] = true, ["骑士"] = true,
+	["桑夫·塔斯达尔"] = true, ["破碎者鲁普图兰"] = true, ["鲁普图兰的碎块"] = true,
+	["库鲁尔"] = true, ["孟菲斯托斯"] = true,
+	-- 卡下与卡上共用 GetRealZoneText() 返回的“卡拉赞之塔”。
+	["布莱克沃尔德勋爵二世"] = true, ["巢穴女王阿拉克萨娜"] = true,
+	["格里齐基尔"] = true, ["爪王嚎牙"] = true, ["莫罗斯"] = true,
+}
+
+local bossesByZone = {
+	["纳克萨玛斯"] = naxxBosses, ["上层大墓地"] = naxxBosses,
+	["卡拉赞之塔"] = karazhanBosses, ["荒芜巨岩"] = karazhanBosses,
+}
+
 -- 统一的目标类型判断函数
 function AC.Lib.GetTargetType()
 	if not UnitExists("target") then
 		return "none"
 	end
-	
-	local targetMaxHealth = UnitHealthMax("target")
-	
-	-- 统一判断标准：世界Boss或血量大于等于200000的为Boss，其他都是小怪
-	local classification = UnitClassification("target")
-	local isWorldBoss = classification == "worldboss"
-	
-	-- 如果没有血量信息，只检查是否为世界Boss
-	if not targetMaxHealth then
-		if isWorldBoss then
-			return "boss"
-		else
-			return "trash"  -- 无法获取血量信息的目标默认为小怪
-		end
+
+	local bosses = bossesByZone[GetRealZoneText()]
+	if bosses then
+		return bosses[UnitName("target")] and "boss" or "trash"
 	end
-	
-	if isWorldBoss or targetMaxHealth >= 200000 then
+
+	if UnitClassification("target") == "worldboss" or (UnitHealthMax("target") or 0) >= 200000 then
 		return "boss"
-	else
-		return "trash"
 	end
+	return "trash"
 end
 
 -- 判断目标是否为小怪

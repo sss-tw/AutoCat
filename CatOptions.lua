@@ -36,7 +36,7 @@ local defaultConfig = {
         healing = {
                 rejuv_rank = 6         -- 愈合等级（1-9）
         },
-        -- 饰品设置
+        -- 旧版共通饰品开关，界面已移除，只用于鸟德、熊德饰品设置的首次迁移
         trinket = {
                 upper = false,          -- 是否自动使用上部饰品
                 below = true            -- 是否自动使用下部饰品
@@ -110,7 +110,8 @@ local defaultConfig = {
 			lowHealthNoSwarmThreshold = 100000, -- 低血量不打虫群触发阈值
 			multiDot = true,             -- 给名单里的非目标小怪补虫群/月火
 			sanvControl = true,          -- 桑夫·塔斯达尔战斗自动选目标
-			multiDotNames = "疫病石像鬼,缝合喷吐者,缝补傀儡,骑士,战车,主教,鲁普图兰的碎块,摇摇欲坠的流放者,恶魔之心,红枭,蓝枭",
+			smartExecute = true,         -- 目标读条落地前会死时改打愤怒/月火
+			multiDotNames = "疫病石像鬼,缝合喷吐者,缝补傀儡,地穴卫士,阿努比萨斯哨兵,沙尔图拉皇家卫士,骑士,战车,主教,鲁普图兰的碎块,摇摇欲坠的流放者,恶魔之心,红枭,蓝枭",
 			idol_dance = true,           -- 是否自动使用神像舞
 			hastePotion = "none",        -- 加速药水：none/boss/use
 		},
@@ -147,8 +148,6 @@ AutoCat.Options = {
 	lowHealthBackstab = 0,
 	lowHealthBackstabThreshold = 100000,
 	useUnitXP = 1,
-	trinketUpper = 0,
-	trinketBelow = 1,
 	healthStone = 1,
 	healthStoneValue = 3000,
 	herbalTea = 1,
@@ -199,6 +198,26 @@ function Cat:OnInitialize()
 	if t35Burst.haste_potion == nil then t35Burst.haste_potion = "none" end
 	if t35Burst.rake == nil then t35Burst.rake = true end
 	if t35Burst.rip == nil then t35Burst.rip = true end
+
+	-- 名单在设置界面里改不了，存的还是旧默认名单就换成新名单，手动改过的不动
+	local birdCombat = self.db.profile.bird and self.db.profile.bird.combat
+	if birdCombat and birdCombat.multiDotNames == "疫病石像鬼,缝合喷吐者,缝补傀儡,骑士,战车,主教,鲁普图兰的碎块,摇摇欲坠的流放者,恶魔之心,红枭,蓝枭" then
+		birdCombat.multiDotNames = defaultConfig.bird.combat.multiDotNames
+	end
+	-- 鸟德、熊德饰品原来共用共通开关，第一次加载时沿用原来的开关状态
+	local trinket = self.db.profile.trinket or {}
+	local trinketOwners = { birdCombat, self.db.profile.bear }
+	for i = 1, 2 do
+		local owner = trinketOwners[i]
+		if owner then
+			if owner.trinketUpper == nil then
+				owner.trinketUpper = trinket.upper and "use" or "none"
+			end
+			if owner.trinketBelow == nil then
+				owner.trinketBelow = trinket.below and "use" or "none"
+			end
+		end
+	end
 	
 	-- 应用配置
 	self:ApplyConfig()
@@ -611,12 +630,24 @@ function Cat:OnInitialize()
 							self:ApplyConfig()
 						end
 					},
+					smart_execute = {
+						type = "toggle",
+						name = "智能斩杀",
+						desc = "按目标最近2秒的掉血速度估算剩余寿命：星火读不完就改打愤怒，愤怒也读不完就打瞬发月火",
+						order = 3.17,
+						get = function() return self.db.profile.bird.combat.smartExecute end,
+						set = function(value)
+							self.db.profile.bird.combat.smartExecute = value
+							self:ApplyConfig()
+						end
+					},
 					multi_dot_names = {
 						type = "text",
 						name = "补DoT小怪名单",
 						desc = "用逗号分隔的怪物名字",
 						usage = "<名字,名字,...>",
 						order = 3.2,
+						guiHidden = true,
 						get = function() return self.db.profile.bird.combat.multiDotNames end,
 						set = function(value)
 							self.db.profile.bird.combat.multiDotNames = value
@@ -648,6 +679,38 @@ function Cat:OnInitialize()
 							["none"] = "不吃",
 							["boss"] = "仅boss",
 							["use"] = "总是吃"
+						}
+					},
+					trinket_upper = {
+						type = "text",
+						name = "上部饰品",
+						desc = "战斗中上部饰品的使用策略",
+						order = 4.6,
+						get = function() return self.db.profile.bird.combat.trinketUpper end,
+						set = function(value)
+							self.db.profile.bird.combat.trinketUpper = value
+							self:ApplyConfig()
+						end,
+						validate = {
+							["none"] = "不使用",
+							["use"] = "总是使用",
+							["boss"] = "Boss使用"
+						}
+					},
+					trinket_below = {
+						type = "text",
+						name = "下部饰品",
+						desc = "战斗中下部饰品的使用策略",
+						order = 4.7,
+						get = function() return self.db.profile.bird.combat.trinketBelow end,
+						set = function(value)
+							self.db.profile.bird.combat.trinketBelow = value
+							self:ApplyConfig()
+						end,
+						validate = {
+							["none"] = "不使用",
+							["use"] = "总是使用",
+							["boss"] = "Boss使用"
 						}
 					},
 					aoe_header = {
@@ -782,6 +845,43 @@ function Cat:OnInitialize()
 				desc = "设置熊德战斗相关选项",
 				order = 3,
 				args = {
+					trinket_header = {
+						type = "header",
+						name = "饰品设置",
+						order = 0.1,
+					},
+					trinket_upper = {
+						type = "text",
+						name = "上部饰品",
+						desc = "目标在近战范围内时上部饰品的使用策略",
+						order = 0.2,
+						get = function() return self.db.profile.bear.trinketUpper end,
+						set = function(value)
+							self.db.profile.bear.trinketUpper = value
+							self:ApplyConfig()
+						end,
+						validate = {
+							["none"] = "不使用",
+							["use"] = "总是使用",
+							["boss"] = "Boss使用"
+						}
+					},
+					trinket_below = {
+						type = "text",
+						name = "下部饰品",
+						desc = "目标在近战范围内时下部饰品的使用策略",
+						order = 0.3,
+						get = function() return self.db.profile.bear.trinketBelow end,
+						set = function(value)
+							self.db.profile.bear.trinketBelow = value
+							self:ApplyConfig()
+						end,
+						validate = {
+							["none"] = "不使用",
+							["use"] = "总是使用",
+							["boss"] = "Boss使用"
+						}
+					},
 					-- 槌击设置
 					maul_header = {
 						type = "header",
@@ -1103,36 +1203,9 @@ function Cat:OnInitialize()
 			common = {
 				type = "group",
 				name = "共通",
-				desc = "设置饰品、消耗品、调试等共通选项",
+				desc = "设置消耗品、调试等共通选项",
 				order = 5,
 				args = {
-					trinket_header = {
-						type = "header",
-						name = "饰品设置",
-						order = 1,
-					},
-					upper = {
-						type = "toggle",
-						name = "使用上部饰品",
-						desc = "是否自动使用上部饰品",
-						order = 2,
-						get = function() return self.db.profile.trinket.upper end,
-						set = function(value) 
-							self.db.profile.trinket.upper = value
-							self:ApplyConfig()
-						end
-					},
-					below = {
-						type = "toggle",
-						name = "使用下部饰品",
-						desc = "是否自动使用下部饰品",
-						order = 3,
-						get = function() return self.db.profile.trinket.below end,
-						set = function(value) 
-							self.db.profile.trinket.below = value
-							self:ApplyConfig()
-						end
-					},
 					consumable_header = {
 						type = "header",
 						name = "消耗品设置",
@@ -1309,10 +1382,6 @@ function Cat:ApplyConfig()
     AutoCat.Options.t35BurstRake = t35Burst.rake and 1 or 0
     AutoCat.Options.t35BurstRip = t35Burst.rip and 1 or 0
     
-    -- 饰品设置
-    AutoCat.Options.trinketUpper = self.db.profile.trinket.upper and 1 or 0
-    AutoCat.Options.trinketBelow = self.db.profile.trinket.below and 1 or 0
-    
     -- 消耗品设置
     AutoCat.Options.healthStone = self.db.profile.consumable.health_stone and 1 or 0
     AutoCat.Options.healthStoneValue = self.db.profile.consumable.health_stone_value
@@ -1352,7 +1421,9 @@ function Cat:ApplyConfig()
             faerieFireWild = self.db.profile.bear.timing.faerieFireWild,
             growl = self.db.profile.bear.timing.growl
         },
-        report = self.db.profile.bear.report
+        report = self.db.profile.bear.report,
+        trinketUpper = self.db.profile.bear.trinketUpper or "none",
+        trinketBelow = self.db.profile.bear.trinketBelow or "none"
     }
     
     -- 鸟德设置 - 融合到AutoCat.Options
@@ -1364,8 +1435,11 @@ function Cat:ApplyConfig()
             multiDot = self.db.profile.bird.combat.multiDot,
             multiDotNames = self.db.profile.bird.combat.multiDotNames,
             sanvControl = self.db.profile.bird.combat.sanvControl,
+            smartExecute = self.db.profile.bird.combat.smartExecute,
             idolDance = self.db.profile.bird.combat.idol_dance and 1 or 0,
-            hastePotion = self.db.profile.bird.combat.hastePotion or "none"
+            hastePotion = self.db.profile.bird.combat.hastePotion or "none",
+            trinketUpper = self.db.profile.bird.combat.trinketUpper or "none",
+            trinketBelow = self.db.profile.bird.combat.trinketBelow or "none"
         },
         aoe = {
             usePotion = self.db.profile.bird.aoe.usePotion,

@@ -378,6 +378,7 @@ function AC.Healer.CastRejuvenation(target, callback)
     end
     
     -- 施放愈合 - 尝试多种方法
+    AC.Event.NoteAction("heal")
     local castSuccess = false
     local castMethod = ""
     
@@ -732,22 +733,20 @@ end
 -- 输出加载信息
 DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96Cat Tip:|r |cFFf9cdfd治疗模块已加载，使用 |r|cFFFFFF00/healrej|r |cFFf9cdfd或 |r|cFFFFFF00/script HealCat()|r |cFFf9cdfd来使用团队治疗功能|r")
 
--- 改进的错误消息处理：参考QuickHeal的分类机制
-local originalUIErrorsFrame_OnEvent = UIErrorsFrame_OnEvent
-UIErrorsFrame_OnEvent = function()
+-- 由 CatEvent 分发施法错误，系统提示仍由原版 UIErrorsFrame 处理。
+function AC.Healer.OnUIError(errorMsg)
+    if not errorMsg then return end
+
     -- 记录错误时间
     AC.Healer.lastErrorTime = GetTime()
     
     -- 添加事件日志
     if AC.Healer.IsDebugging() then
-        if event == "UI_ERROR_MESSAGE" and arg1 then
-            DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96Cat Debug:|r |cFFf9cdfd收到错误事件: "..tostring(arg1).." (时间: "..string.format("%.2f", AC.Healer.lastErrorTime)..")|r")
-        end
+        DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96Cat Debug:|r |cFFf9cdfd收到错误事件: "..tostring(errorMsg).." (时间: "..string.format("%.2f", AC.Healer.lastErrorTime)..")|r")
     end
     
     -- 检查是否是施法错误且有待确认的施法
-    if event == "UI_ERROR_MESSAGE" and arg1 and AC.Healer.pendingCast then
-        local errorMsg = arg1
+    if AC.Healer.pendingCast then
         local target = AC.Healer.pendingCast.target
         local errorType = "unknown"
         local shouldBlacklist = true
@@ -777,7 +776,7 @@ UIErrorsFrame_OnEvent = function()
                 AC.Healer.DebugPrint(2, "法力不足，暂停治疗")
             end
             AC.Healer.pendingCast = nil
-            return originalUIErrorsFrame_OnEvent()
+            return
         elseif string.find(errorMsg, "冷却") or string.find(errorMsg, "cooldown") or
                string.find(errorMsg, "正在冷却") or string.find(errorMsg, "Spell is not ready yet") then
             errorType = "cooldown"
@@ -816,15 +815,14 @@ UIErrorsFrame_OnEvent = function()
         
         -- 清除待确认状态
         AC.Healer.pendingCast = nil
-    elseif event == "UI_ERROR_MESSAGE" and arg1 then
+    else
         -- 即使没有待确认的施法，也记录错误消息用于调试
         -- 这可能是延迟到达的错误消息
         if AC.Healer.IsDebugging() then
-            DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96Cat Debug:|r |cFFf9cdfd收到延迟错误消息: "..tostring(arg1).." (无待确认施法)|r")
+            DEFAULT_CHAT_FRAME:AddMessage("|cFF906d96Cat Debug:|r |cFFf9cdfd收到延迟错误消息: "..tostring(errorMsg).." (无待确认施法)|r")
         end
         
         -- 对于治疗相关的错误，即使延迟也要记录
-        local errorMsg = arg1
         if string.find(errorMsg, "范围") or string.find(errorMsg, "距离") or string.find(errorMsg, "Out of range") or
            string.find(errorMsg, "视线") or string.find(errorMsg, "视野") or string.find(errorMsg, "阻挡") or 
            string.find(errorMsg, "Line of Sight") or string.find(errorMsg, "line of sight") or
@@ -836,9 +834,6 @@ UIErrorsFrame_OnEvent = function()
             end
         end
     end
-    
-    -- 调用原始函数
-    return originalUIErrorsFrame_OnEvent()
 end
 
 -- 创建事件监听帧

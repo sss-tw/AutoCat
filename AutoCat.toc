@@ -8,6 +8,7 @@
 ## Version: 2.4.0
 ## SavedVariablesPerCharacter: AutoCatDB, AutoCatUI
 
+BackpackSlots.lua
 Core.lua
 CatLib.lua
 CatEvent.lua
