@@ -387,6 +387,11 @@ function AC.Lib.GetShape(id)
 	return false
 end
 
+-- 是否在猎豹形态。变形栏顺序随已学形态变化（没学水栖时猎豹在第2格），只有猎豹形态用能量
+function AC.Lib.InCatForm()
+	return UnitPowerType("player") == 3
+end
+
 -- 德鲁伊变形后的蓝获取
 function AC.Lib.DriudMana()
 	-- Nampower扩展了变形状态下 UnitMana 的返回值。

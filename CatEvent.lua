@@ -394,7 +394,7 @@ AC.Event.lastEnergyTick = 0
 local tickEnergy = nil
 
 local function NoteEnergyTick(e)
-    if not AC.Lib.GetShape(3) then
+    if not AC.Lib.InCatForm() then
         tickEnergy = nil
         return
     end
@@ -406,6 +406,20 @@ local function NoteEnergyTick(e)
         end
     end
     tickEnergy = e
+end
+
+-- 能量只要上涨就写一行战斗记录，不区分来源
+local loggedEnergy = nil
+
+local function LogEnergyGain(e)
+    if not AC.Lib.InCatForm() then
+        loggedEnergy = nil
+        return
+    end
+    if loggedEnergy and e > loggedEnergy then
+        WriteCombatLog("你回复了" .. (e - loggedEnergy) .. "点能量（" .. loggedEnergy .. "→" .. e .. "）")
+    end
+    loggedEnergy = e
 end
 
 -- 距下一次自然回能的秒数；最近4秒内没观察到回能时返回nil
@@ -800,7 +814,7 @@ function AC.EventHandlers.OnEvent()
     
     -- 形态变化后处理：只要不是猫形态，就清除猛虎之怒计时
     elseif event == "PLAYER_AURAS_CHANGED" or event == "UPDATE_SHAPESHIFT_FORM" or event == "UPDATE_SHAPESHIFT_FORMS" then
-        if AC.Combat and AC.Combat.ClearTigerFuryTimer and not AC.Lib.GetShape(3) then
+        if AC.Combat and AC.Combat.ClearTigerFuryTimer and not AC.Lib.InCatForm() then
             AC.Combat.ClearTigerFuryTimer()
         end
         if event == "PLAYER_AURAS_CHANGED" and AC.Bear and AC.Bear.UpdateReportBuffs then
@@ -817,6 +831,7 @@ function AC.EventHandlers.OnEvent()
     elseif event == "UNIT_ENERGY" and arg1 == "player" then
         local e = UnitMana("player")
         NoteEnergyTick(e)
+        LogEnergyGain(e)
         if e < 100 then -- 防止获取到蓝
             local Difference = e-AC.Event.oldEnergy
             --message("起始"..AC.Event.oldEnergy.."  当前"..e.."  差值"..Difference)

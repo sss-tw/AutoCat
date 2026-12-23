@@ -67,7 +67,7 @@ local function HandleThreatCower(combat)
 	if UnitHealthMax("target") <= 200000 then
 		return false
 	end
-	if not AC.Lib.GetShape(3) then
+	if not AC.Lib.InCatForm() then
 		return false
 	end
 	local myPerc = TWTtargetThreat("m")
@@ -319,7 +319,7 @@ AutoCat.Run = function(type)
 	HandleThreatCower(combat)
 
 	-- 确保在豹子形态下
-	if not AC.Lib.GetShape(3) then
+	if not AC.Lib.InCatForm() then
 		CastSpellByName("猎豹形态(变形)")
 		return
 	end
